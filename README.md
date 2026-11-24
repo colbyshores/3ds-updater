@@ -1,0 +1,117 @@
+# 3ds-updater
+
+A self-update library for Nintendo 3DS homebrew titles. A game links it in, and
+on boot (opt-in) it checks whether a newer build of that game is published, asks
+the player, then downloads the new CIA and installs it **over the running title**
+before relaunching into the new version.
+
+It is deliberately host-agnostic: it contains no game paths, no release URLs and
+no version macros of its own. Everything host-specific is supplied at init.
+
+## What it does
+
+- Checks a **primary** source, then a **fallback**, for a newer version.
+- Streams the downloaded CIA straight into the install handle in bounded chunks,
+  so a several-hundred-megabyte title never has to be buffered in RAM.
+- Installs in place with `AM_StartCiaInstallOverwrite` / `AM_FinishCiaInstall`,
+  after an `AM_GetCiaRequiredSpace` free-space check, and cancels rather than
+  leaving a pending title behind if anything fails.
+- Relaunches the title so the freshly installed build boots.
+- Runs **all** network, SD and install work on one worker thread. The main
+  thread only reads a published status, so a slow or dead network cannot stall a
+  frame.
+
+## Requirements
+
+- devkitARM / libctru
+- [`3ds-curl`](https://github.com/devkitPro/pacman-packages) and
+  `3ds-mbedtls`:
+  `pacman -S 3ds-curl 3ds-mbedtls`
+
+The library is meant to be compiled only when those portlibs are present. A host
+normally guards its own call sites with a feature macro and excludes
+`src/updater_3ds.cpp` from the build when the portlibs are missing, so a tree
+without them is byte-identical to one that never had the updater.
+
+## Integrating
+
+Include `include/3ds_updater/updater.h` (add `include/` to your include path) and
+compile `src/updater_3ds.cpp`.
+
+You then supply the host seam declared in `include/3ds_updater/updater_host.h`:
+
+```c
+struct UpdaterHostInfo {
+    const char *cfg_dir, *cfg_path;        /* your writable config location   */
+    const char *ca_path;                   /* where to write the CA bundle    */
+    const char *temp_cia_path;             /* scratch space for the download  */
+    const char *archive_meta_url;          /* primary: archive.org metadata   */
+    const char *archive_dl_url;
+    const char *archive_artifact_name;     /* the "files" entry that is the CIA */
+    const char *github_url;                /* fallback: releases/latest API    */
+    const char *user_agent_header;         /* full "User-Agent: ..." line      */
+};
+
+void updater_host_thread_init(void);            /* first thing on the worker   */
+void updater_host_log(const char *msg);         /* diagnostics                 */
+void updater_host_local_version(int out[3]);    /* your (major, minor, rev)    */
+```
+
+`updater_host_thread_init()` exists because embedded targets often require
+per-thread numerical setup (for example Flush-to-Zero / Default-NaN on ARM). The
+library never touches FPSCR itself and has no opinion about your numerical mode.
+
+Call `updater_init(&your_host_info)` early, `updater_start_check()` once, then
+poll `updater_status()` from your UI. On `UpdaterStatus::UpdateAvailable` ask the
+player; on yes call `updater_start_install()`, show `updater_get_progress()`, and
+when you reach `ReadyToRelaunch` call `updater_relaunch()`. Call
+`updater_shutdown()` during your normal teardown, before you shut networking down.
+
+Every endpoint in `UpdaterHostInfo` is only a default — each can be overridden at
+runtime by the `key=value` config file at `cfg_path`, so a shipped title can be
+retargeted without a rebuild. Unknown keys are ignored, so a newer config never
+breaks an older build. Checking is **opt-in**: `checked=0` by default.
+
+## Behaviour worth knowing
+
+**Failover, not merge.** The primary source wins when it answers, and the
+fallback is consulted only when the primary is unreachable or yields no usable
+artifact. The accepted source and its download URL always travel together — a
+version is never paired with a different source's URL. This policy lives in one
+function, `select_update_candidate()` in `src/updater_3ds.cpp`; if you want
+newest-across-sources instead of primary-wins, that is the one place to change.
+
+**A failed check is silent.** If the player is offline, or both sources are down,
+nothing is shown and the game just boots. Only a failure *after* the player
+already agreed to an update is surfaced, because that is a failure they are
+waiting on. This is a nice-to-have feature, not a necessity, and it should never
+nag.
+
+**TLS verification is never disabled.** `CURLOPT_SSL_VERIFYPEER` and
+`CURLOPT_SSL_VERIFYHOST` stay on and a CA bundle is written to `ca_path`. The
+bundled roots in `include/3ds_updater/updater_ca.h` cover the default endpoints;
+replace them if you retarget the endpoints.
+
+## Status: unverified on hardware
+
+This library has **not** been confirmed to work on a physical 3DS. Specifically
+unproven:
+
+- The TLS handshake against archive.org and api.github.com on stock firmware.
+  Both hosts do speak TLS 1.2, but the console's cipher support is the unknown.
+- Overwriting the title that is currently running. The running title has its own
+  romfs mounted, and the behaviour of replacing its installed contents in place
+  has not been observed on a device.
+- Self-relaunch (`NS_RebootToTitle` / `NS_LaunchTitle` + `NS_TerminateTitle`).
+- The worker stack size (128 KiB is a conservative guess; a stack overflow in the
+  network path would be silent corruption).
+- `statvfs` free-space reporting on `sdmc:`.
+
+Treat those as the things to test first on real hardware.
+
+## License
+
+MIT — see [LICENSE](LICENSE). You may use this in a closed-source title; you are
+not required to release your source. Including the copyright and license notice
+in substantial copies is the only obligation, and attribution is appreciated but
+not enforced beyond that.
