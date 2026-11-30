@@ -903,9 +903,14 @@ void Updater::do_install()
         u64 required = 0;
         if (R_SUCCEEDED(AM_GetCiaRequiredSpace(&required, media, ciaFile))) {
             u64 free_bytes = sd_free_bytes();
-            updater_host_log("updater: CIA requires %llu bytes on media %d (%llu free)\n",
-                        (unsigned long long)required, (int)media,
-                        (unsigned long long)free_bytes);
+            {
+                char logbuf[128];
+                snprintf(logbuf, sizeof(logbuf),
+                         "updater: CIA requires %llu bytes on media %d (%llu free)\n",
+                         (unsigned long long)required, (int)media,
+                         (unsigned long long)free_bytes);
+                updater_host_log(logbuf);
+            }
             if (required != 0 && free_bytes != 0 && free_bytes < required) {
                 FSFILE_Close(ciaFile);
                 remove(g_host.temp_cia_path);
