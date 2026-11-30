@@ -275,6 +275,41 @@ bool json_object_after_key(const char *json, const char *key, const char **begin
     return false;
 }
 
+/* Locate, in a JSON list of flat objects (archive.org's "files":
+ * [ {"name":"x", ...}, ... ]), the object whose "name" is exactly
+ * `name`. json_object_after_key cannot do this: it assumes a dict
+ * keyed by filename, so against the real format it returns the NEXT
+ * file's object — or nothing when the artifact is last, which is the
+ * usual case. Scans the value of each "name": key and brackets the
+ * enclosing object. */
+bool json_named_object(const char *json, const char *name, const char **begin, const char **end)
+{
+    const char *p = json;
+    while (p) {
+        char value[128] = "";
+        const char *after = nullptr;
+        const char *hit = strstr(p, "\"name\"");
+        if (!hit) return false;
+        if (!json_string(hit, "name", value, sizeof(value), &after)) return false;
+        if (strcmp(value, name) == 0) {
+            /* the enclosing '{' is the nearest one before the key */
+            const char *b = hit;
+            while (b > json && *b != '{') b--;
+            if (*b != '{') return false;
+            int depth = 0;
+            const char *q = b;
+            while (*q) {
+                if (*q == '{') depth++;
+                else if (*q == '}') { depth--; if (depth == 0) { *begin = b; *end = q + 1; return true; } }
+                q++;
+            }
+            return false;
+        }
+        p = after ? after : hit + 6;
+    }
+    return false;
+}
+
 /* ---- curl write sinks -------------------------------------------------- */
 
 struct ManifestBuf {
@@ -623,7 +658,7 @@ bool Updater::select_update_candidate(UpdaterResult *res)
     bool archive_answered = fetch(cfg_.archive_meta, &ab, &ahttp);
     if (archive_answered) {
         const char *b = nullptr, *e = nullptr;
-        if (json_object_after_key(ab.data, g_host.archive_artifact_name, &b, &e)) {
+        if (json_named_object(ab.data, g_host.archive_artifact_name, &b, &e)) {
             /* copy the object span so the key search stays local to it */
             size_t span = (size_t)(e - b);
             char *obj = (char *)malloc(span + 1);
