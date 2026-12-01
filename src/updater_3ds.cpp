@@ -1096,7 +1096,7 @@ void Updater::do_install()
     }
     status_ = UpdaterStatus::Installing;
     Handle installHandle = 0;
-    Result r = AM_StartCiaInstall(&installHandle, media);
+    Result r = AM_StartCiaInstall(media, &installHandle);
     if (R_FAILED(r)) {
         { char b[96]; snprintf(b, sizeof(b), "updater: StartCiaInstall failed r=0x%08lX media=%d\n", (unsigned long)r, (int)media); updater_host_log(b); }
         remove(g_host.temp_cia_path);
