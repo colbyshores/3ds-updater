@@ -435,6 +435,7 @@ class Updater {
     bool          initialized = false;
     bool          curl_ready = false;
     bool          soc_ready = false;
+    bool          am_ready = false;
     u32          *soc_buffer = nullptr;
 
     UpdaterCfg    cfg_;
@@ -521,6 +522,25 @@ bool Updater::init()
     }
     soc_ready = true;
 
+    /* AM serves every install call below (and the title lookups).
+     * Without amInit the service handle is invalid and they all fail
+     * 0xD8E007F7 (invalid handle) -- measured on hardware 2026-11-30
+     * after a full download died at StartCiaInstallOverwrite. */
+    {
+        Result amr = amInit();
+        if (R_FAILED(amr)) {
+            char b[96];
+            snprintf(b, sizeof(b), "updater: amInit failed r=0x%08lX, install disabled\n", (unsigned long)amr);
+            updater_host_log(b);
+            socExit(); soc_ready = false;
+            free(soc_buffer); soc_buffer = nullptr;
+            curl_global_cleanup(); curl_ready = false;
+            initialized = true;
+            return true;   /* inert, not a boot failure */
+        }
+        am_ready = true;
+    }
+
     LightLock_Init(&lock);
     thread_exit = false;
     thread = threadCreate(thread_entry, this, WORKER_STACK_SIZE, 0x28, -2, false);
@@ -548,6 +568,7 @@ void Updater::shutdown()
         threadFree(thread);
         thread = nullptr;
     }
+    if (am_ready) { amExit(); am_ready = false; }
     if (soc_ready) { socExit(); soc_ready = false; }
     if (soc_buffer) { free(soc_buffer); soc_buffer = nullptr; }
     if (curl_ready) { curl_global_cleanup(); curl_ready = false; }
