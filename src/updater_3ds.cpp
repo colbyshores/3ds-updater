@@ -28,6 +28,7 @@
 
 #include <3ds.h>
 #include <curl/curl.h>
+#include <sys/socket.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -333,6 +334,20 @@ size_t manifest_write(char *ptr, size_t size, size_t nmemb, void *userp)
     return add;
 }
 
+/* Socket buffers for every transfer (Steveice10/FBI PR #4, measured on
+ * hardware there): the soc service's defaults cap the TCP receive
+ * window over high-latency links. 48K/48K was their measured fastest
+ * of the sizes the stack accepts (64K+ reliably breaks the TLS
+ * handshake mid-flight). Errors are ignored; the stack clamps. */
+int updater_sockopt(void * /*userdata*/, curl_socket_t fd, curlsocktype /*purpose*/)
+{
+    int rcvbuf = 48 * 1024;
+    int sndbuf = 48 * 1024;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const void *)&rcvbuf, sizeof(rcvbuf));
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const void *)&sndbuf, sizeof(sndbuf));
+    return CURL_SOCKOPT_OK;
+}
+
 /* Streams straight to the SD temp file. Aborts (returns != requested) if the
  * player cancels, the worker is exiting, or a write fails. */
 struct FileSink {
@@ -340,6 +355,18 @@ struct FileSink {
     u64    written;
     volatile bool *abort_flag;
     volatile u64 *progress;   /* mirrors written for get_progress readers */
+    /* Staging: curl hands over <=16K chunks; flushing 64K at a time
+     * quarters the fwrite calls into the SD layer (FBI PR #4's shape). */
+    char   stage[64 * 1024];
+    size_t staged = 0;
+    bool flush()
+    {
+        if (staged == 0) return true;
+        size_t n = fwrite(stage, 1, staged, file);
+        if (n != staged) return false;
+        staged = 0;
+        return true;
+    }
 };
 
 size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
@@ -347,11 +374,20 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
     FileSink *s = (FileSink *)userp;
     size_t want = size * nmemb;
     if (s->abort_flag && *s->abort_flag) return 0;
-    size_t n = fwrite(ptr, 1, want, s->file);
-    if (n != want) return 0;        /* short write -> abort */
-    s->written += n;
+    const char *in = ptr;
+    size_t left = want;
+    while (left > 0) {
+        size_t room = sizeof(s->stage) - s->staged;
+        size_t take = left < room ? left : room;
+        memcpy(s->stage + s->staged, in, take);
+        s->staged += take;
+        in += take;
+        left -= take;
+        if (s->staged == sizeof(s->stage) && !s->flush()) return 0;
+    }
+    s->written += want;
     if (s->progress) *s->progress = s->written;
-    return n;
+    return want;
 }
 
 /* ---- the updater ------------------------------------------------------- */
@@ -598,6 +634,8 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
 
     curl_easy_setopt(curl, CURLOPT_URL, (char *)url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, manifest_write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -885,6 +923,8 @@ void Updater::do_install()
     struct curl_slist *headers = curl_slist_append(nullptr, g_host.user_agent_header);
     curl_easy_setopt(curl, CURLOPT_URL, res.url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
+    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -906,6 +946,7 @@ void Updater::do_install()
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 
     CURLcode rc = curl_easy_perform(curl);
+    if (rc == CURLE_OK && !sink.flush()) rc = CURLE_WRITE_ERROR;
     long code = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(headers);
