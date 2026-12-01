@@ -1075,7 +1075,7 @@ void Updater::do_install()
         return;
     }
 
-    tmp = fopen(g_host.temp_cia_path, "rb");
+    FILE *tmp = fopen(g_host.temp_cia_path, "rb");
     if (!tmp) {
         AM_CancelCIAInstall(installHandle);
         remove(g_host.temp_cia_path);
