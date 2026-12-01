@@ -13,10 +13,13 @@ no version macros of its own. Everything host-specific is supplied at init.
 - Checks a **primary** source, then a **fallback**, for a newer version.
 - Streams the downloaded CIA straight into the install handle in bounded chunks,
   so a several-hundred-megabyte title never has to be buffered in RAM.
-- Installs in place with `AM_StartCiaInstallOverwrite` / `AM_FinishCiaInstall`,
-  after an `AM_GetCiaRequiredSpace` free-space check, and cancels rather than
+- Installs in place over the running title with FBI's recipe
+  (`AM_StartCiaInstall` after preparing the SD title database,
+  512 KiB chunks, `AM_FinishCiaInstall`), after an
+  `AM_GetCiaRequiredSpace` free-space check, and cancels rather than
   leaving a pending title behind if anything fails.
-- Relaunches the title so the freshly installed build boots.
+- Relaunches by setting APT's chainloader to the title itself: the
+  game then quits normally and the freshly installed build starts.
 - Runs **all** network, SD and install work on one worker thread. The main
   thread only reads a published status, so a slow or dead network cannot stall a
   frame.
@@ -92,22 +95,36 @@ nag.
 bundled roots in `include/3ds_updater/updater_ca.h` cover the default endpoints;
 replace them if you retarget the endpoints.
 
-## Status: unverified on hardware
+## Status: hardware-verified in MDK (2026-11-30)
 
-This library has **not** been confirmed to work on a physical 3DS. Specifically
-unproven:
+Confirmed on a physical 3DS in MDK, the canary deployment: TLS to
+archive.org, the metadata comparison, the full download with live
+progress, and installing over the running title. Still worth care:
 
-- The TLS handshake against archive.org and api.github.com on stock firmware.
-  Both hosts do speak TLS 1.2, but the console's cipher support is the unknown.
-- Overwriting the title that is currently running. The running title has its own
-  romfs mounted, and the behaviour of replacing its installed contents in place
-  has not been observed on a device.
-- Self-relaunch (`NS_RebootToTitle` / `NS_LaunchTitle` + `NS_TerminateTitle`).
-- The worker stack size (128 KiB is a conservative guess; a stack overflow in the
-  network path would be silent corruption).
-- `statvfs` free-space reporting on `sdmc:`.
+- The worker stack size (128 KiB is a conservative guess; a stack overflow
+  in the network path would be silent corruption).
+- `statvfs` free-space reporting on `sdmc:` (only ever a best-effort gate).
 
-Treat those as the things to test first on real hardware.
+## Lessons from the canary (2026-11-30, each cost a hardware cycle)
+
+- **`amInit()` or every AM call fails `0xD8E007F7`** (invalid handle)
+  at install time, after a perfect download.
+- **archive.org's metadata is a LIST** of `{"name": ...}` objects, not
+  a filename-keyed dict. Match the entry whose name equals the
+  artifact name.
+- **AM refuses same-version installs** (and outdated ones). Bump the
+  title version every release; the comparison source and the CIA's
+  packed title version must move together.
+- **No total download timeout.** Failure is a stall: 0 bytes of
+  progress for 30 consecutive seconds (`LOW_SPEED_LIMIT=1`,
+  `LOW_SPEED_TIME=30`).
+- **Speed lives in the socket buffers** (FBI PR #4): 48K/48K
+  SO_RCVBUF/SO_SNDBUF via a sockopt callback, plus big staging.
+  The soc defaults cap the TCP window at ~100 KB/s territory.
+- **Redirects are the server's choice.** Follow up to 10 hops of any
+  3xx, fail over between the direct item-server URL and the
+  /download/ endpoint automatically, and log curl's own error text
+  on refusal -- never guess from a generic failure.
 
 ## License
 
