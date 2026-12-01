@@ -334,6 +334,20 @@ size_t manifest_write(char *ptr, size_t size, size_t nmemb, void *userp)
     return add;
 }
 
+/* Redirects are the server's choice, not ours: archive.org moves
+ * downloads between mirrors with 301/302s whenever it likes. So the
+ * mechanism ACCOUNTS for them instead of avoiding them: follow up to
+ * 10 hops, pin redirect protocols to HTTPS explicitly, and capture
+ * curl's own error text on failure so the log says what the stack
+ * actually refused. */
+void apply_redirect_policy(CURL *curl, char *errbuf)
+{
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+    if (errbuf) curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
+}
+
 /* Socket buffers for every transfer (Steveice10/FBI PR #4, measured on
  * hardware there): the soc service's defaults cap the TCP receive
  * window over high-latency links. 48K/48K was their measured fastest
@@ -638,8 +652,8 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, manifest_write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+    char errbuf[CURL_ERROR_SIZE] = "";
+    apply_redirect_policy(curl, errbuf);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)cfg_.timeout_sec);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
@@ -656,6 +670,14 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
     curl_easy_cleanup(curl);
 
     if (rc != CURLE_OK || out->overflow || out->data == nullptr) {
+        /* Redirects are the server's business, not ours (we follow up
+         * to 10 hops of any 301/302/307/308, cross-host included). If
+         * the stack still refuses, the log must say exactly what it
+         * refused, because guessing costs a hardware cycle each. */
+        char logbuf[192];
+        snprintf(logbuf, sizeof(logbuf), "updater: fetch failed rc=%d http=%ld err=%s\n",
+                 (int)rc, code, errbuf[0] ? errbuf : "(none)");
+        updater_host_log(logbuf);
         if (out->data) free(out->data);
         out->data = nullptr; out->len = 0;
         return false;
@@ -914,71 +936,86 @@ void Updater::do_install()
     }
 
     /* 1. Stream the CIA to the SD card (atomic: the title is untouched until
-     *    the whole file is down). Bounded chunks; never buffered whole. */
-    remove(g_host.temp_cia_path);
-    FILE *tmp = fopen(g_host.temp_cia_path, "wb");
-    if (!tmp) {
-        LightLock_Lock(&lock);
-        result_.error = UPDATER_ERR_INSTALL;
-        snprintf(result_.error_text, sizeof(result_.error_text), "cannot open temp file");
-        status_ = UpdaterStatus::Failed;
-        LightLock_Unlock(&lock);
-        return;
+     *    the whole file is down). Redirects are the server's business --
+     *    archive.org moves downloads between mirrors whenever it likes --
+     *    so the mechanism accounts for them automatically: curl follows
+     *    up to 10 hops of any 3xx, and if a route still dies (a mirror
+     *    refusing, a TLS path the stack dislikes) the other known route
+     *    is tried. Every refusal is logged with curl's own error text. */
+    const char *routes[2] = { res.url, cfg_.archive_dl };
+    bool downloaded = false;
+    CURLcode last_rc = CURLE_FAILED_INIT;
+    long last_code = 0;
+    u64 written = 0;
+    for (int attempt = 0; attempt < 2 && !downloaded; attempt++) {
+        const char *url = routes[attempt];
+        if (!url || !url[0]) continue;
+        if (attempt > 0 && strcmp(url, routes[0]) == 0) break;
+        remove(g_host.temp_cia_path);
+        progress_done = 0;
+        char errbuf[CURL_ERROR_SIZE] = "";
+        CURLcode rc = CURLE_FAILED_INIT;
+        long code = 0;
+        u64 got = 0;
+        FILE *tmp = fopen(g_host.temp_cia_path, "wb");
+        if (!tmp) {
+            LightLock_Lock(&lock);
+            result_.error = UPDATER_ERR_INSTALL;
+            snprintf(result_.error_text, sizeof(result_.error_text), "cannot open temp file");
+            status_ = UpdaterStatus::Failed;
+            LightLock_Unlock(&lock);
+            return;
+        }
+        CURL *curl = curl_easy_init();
+        if (curl) {
+            FileSink sink = { tmp, 0, &cancel_requested, &progress_done };
+            struct curl_slist *headers = curl_slist_append(nullptr, g_host.user_agent_header);
+            curl_easy_setopt(curl, CURLOPT_URL, url);
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+            curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
+            curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write_cb);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+            apply_redirect_policy(curl, errbuf);
+            curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
+            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
+            curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+            curl_easy_setopt(curl, CURLOPT_CAINFO, cfg_.ca_path);
+            curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+            rc = curl_easy_perform(curl);
+            if (rc == CURLE_OK && !sink.flush()) rc = CURLE_WRITE_ERROR;
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            got = sink.written;
+        }
+        fclose(tmp);
+        last_rc = rc; last_code = code; written = got;
+        if (rc == CURLE_OK && code == 200) { downloaded = true; break; }
+        {
+            char logbuf[224];
+            snprintf(logbuf, sizeof(logbuf),
+                     "updater: download route %d failed rc=%d http=%ld err=%s\n",
+                     attempt, (int)rc, code, errbuf[0] ? errbuf : "(none)");
+            updater_host_log(logbuf);
+        }
+        if (cancel_requested) break;
     }
-
-    CURL *curl = curl_easy_init();
-    if (!curl) {
-        fclose(tmp); remove(g_host.temp_cia_path);
-        LightLock_Lock(&lock);
-        result_.error = UPDATER_ERR_INSTALL; status_ = UpdaterStatus::Failed;
-        LightLock_Unlock(&lock);
-        return;
-    }
-    FileSink sink = { tmp, 0, &cancel_requested, &progress_done };
-    struct curl_slist *headers = curl_slist_append(nullptr, g_host.user_agent_header);
-    curl_easy_setopt(curl, CURLOPT_URL, res.url);
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
-    curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    /* No total CURLOPT_TIMEOUT here: cfg_.timeout_sec sizes the small
-     * metadata fetch, and a 245 MB CIA at 3DS WiFi speeds needs minutes.
-     * The connect timeout still applies, and the low-speed guard below
-     * is the stall check (under 1 KB/s for 60 s aborts). */
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
-    /* Stall = failure (owner's rule): no total time limit; abort only
-     * when the transfer makes no progress for 30 consecutive seconds
-     * (below 1 byte/s for 30 s). */
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
-    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    curl_easy_setopt(curl, CURLOPT_CAINFO, cfg_.ca_path);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-    CURLcode rc = curl_easy_perform(curl);
-    if (rc == CURLE_OK && !sink.flush()) rc = CURLE_WRITE_ERROR;
-    long code = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-    fclose(tmp);
 
     if (cancel_requested) { remove(g_host.temp_cia_path); status_ = UpdaterStatus::Cancelled; return; }
-    if (rc != CURLE_OK || code != 200) {
+    if (!downloaded) {
         remove(g_host.temp_cia_path);
         LightLock_Lock(&lock);
-        result_.error = (code != 0 && code != 200) ? UPDATER_ERR_HTTP : UPDATER_ERR_TLS;
+        result_.error = (last_code != 0 && last_code != 200) ? UPDATER_ERR_HTTP : UPDATER_ERR_TLS;
         snprintf(result_.error_text, sizeof(result_.error_text), "download failed");
         status_ = UpdaterStatus::Failed;
         LightLock_Unlock(&lock);
         return;
     }
-    if (res.size != 0 && sink.written != res.size) {
+    if (res.size != 0 && written != res.size) {
         remove(g_host.temp_cia_path);
         LightLock_Lock(&lock);
         result_.error = UPDATER_ERR_SHORT_READ;
