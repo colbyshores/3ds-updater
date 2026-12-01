@@ -735,7 +735,22 @@ bool Updater::select_update_candidate(UpdaterResult *res)
 
                 if (archive_artifact_is_newer(size, mtime)) {
                     res->source = UpdaterSource::ArchiveOrg;
-                    snprintf(res->url, sizeof(res->url), "%s", cfg_.archive_dl);
+                    /* Go straight at the item's own server (the metadata's
+                     * d1 + dir): the /download/ endpoint answers with a
+                     * redirect to exactly this host, and every redirect
+                     * hop is another chance for the handheld stack to
+                     * fail (301/302 handling, a second TLS handshake).
+                     * No redirect, no hop. The configured URL stays the
+                     * fallback when the fields are absent. */
+                    char server[96] = "", dir[128] = "";
+                    json_string(ab.data, "d1", server, sizeof(server), nullptr);
+                    json_string(ab.data, "dir", dir, sizeof(dir), nullptr);
+                    if (server[0] && dir[0]) {
+                        snprintf(res->url, sizeof(res->url), "https://%s%s/%s",
+                                 server, dir, g_host.archive_artifact_name);
+                    } else {
+                        snprintf(res->url, sizeof(res->url), "%s", cfg_.archive_dl);
+                    }
                     res->size = size;
                     res->mtime = mtime;
                     snprintf(res->crc32, sizeof(res->crc32), "%s", crc);
