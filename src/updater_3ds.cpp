@@ -1066,6 +1066,7 @@ void Updater::do_install()
     Handle installHandle = 0;
     Result r = AM_StartCiaInstallOverwrite(&installHandle, media);
     if (R_FAILED(r)) {
+        { char b[96]; snprintf(b, sizeof(b), "updater: StartCiaInstallOverwrite failed r=0x%08lX media=%d\n", (unsigned long)r, (int)media); updater_host_log(b); }
         remove(g_host.temp_cia_path);
         LightLock_Lock(&lock);
         result_.error = UPDATER_ERR_INSTALL;
@@ -1092,7 +1093,12 @@ void Updater::do_install()
     while (io_ok && (n = fread(chunk, 1, INSTALL_CHUNK, tmp)) > 0) {
         if (cancel_requested) { io_ok = false; break; }
         u32 written = 0;
-        if (R_FAILED(FSFILE_Write(installHandle, &written, offset, chunk, (u32)n, 0)) || written != n) {
+        Result wr = FSFILE_Write(installHandle, &written, offset, chunk, (u32)n, 0);
+        if (R_FAILED(wr) || written != n) {
+            char b[128];
+            snprintf(b, sizeof(b), "updater: install write failed r=0x%08lX at %llu/%llu\n",
+                     (unsigned long)wr, (unsigned long long)offset, (unsigned long long)n);
+            updater_host_log(b);
             io_ok = false; break;
         }
         offset += n;
@@ -1115,6 +1121,7 @@ void Updater::do_install()
     }
 
     r = AM_FinishCiaInstall(installHandle);   /* commits the overwrite */
+    if (R_FAILED(r)) { char b[96]; snprintf(b, sizeof(b), "updater: FinishCiaInstall failed r=0x%08lX\n", (unsigned long)r); updater_host_log(b); }
     remove(g_host.temp_cia_path);
 
     if (R_FAILED(r)) {
