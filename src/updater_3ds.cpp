@@ -63,7 +63,7 @@ constexpr int  WORKER_POLL_MS    = 25;
 /* Bounded buffers: the manifest is small (metadata JSON); the CIA is streamed
  * in bounded chunks and NEVER buffered whole (the CIA is ~284 MB). */
 constexpr size_t MANIFEST_CAP   = 2u * 1024u * 1024u;   /* 2 MiB manifest ceiling */
-constexpr size_t INSTALL_CHUNK  = 64u * 1024u;          /* 64 KiB stream chunk */
+constexpr size_t INSTALL_CHUNK  = 512u * 1024u;         /* 512 KiB stream chunk (3dsDL/FBI) */
 constexpr int    DEFAULT_TIMEOUT_SEC = 20;              /* per-source bound */
 
 /* svcGetProcessInfo type that yields the running process's program/title ID. */
@@ -1082,12 +1082,23 @@ void Updater::do_install()
         FSFILE_Close(ciaFile);
     }
 
-    /* 3. Install IN PLACE over the running title. */
+    /* 3. Install IN PLACE over the running title. FBI's recipe (3dsDL
+     * installer.cpp, proven): never remove the installed copy first,
+     * plain AM_StartCiaInstall (not the Overwrite variant, which is
+     * the system updater's and refused here), and create the SD title
+     * database first if AM says there is none. */
+    {
+        bool dbAvailable = true;
+        if (media == MEDIATYPE_SD &&
+            R_SUCCEEDED(AM_QueryAvailableExternalTitleDatabase(&dbAvailable)) && !dbAvailable) {
+            AM_InitializeExternalTitleDatabase(false);
+        }
+    }
     status_ = UpdaterStatus::Installing;
     Handle installHandle = 0;
-    Result r = AM_StartCiaInstallOverwrite(&installHandle, media);
+    Result r = AM_StartCiaInstall(&installHandle, media);
     if (R_FAILED(r)) {
-        { char b[96]; snprintf(b, sizeof(b), "updater: StartCiaInstallOverwrite failed r=0x%08lX media=%d\n", (unsigned long)r, (int)media); updater_host_log(b); }
+        { char b[96]; snprintf(b, sizeof(b), "updater: StartCiaInstall failed r=0x%08lX media=%d\n", (unsigned long)r, (int)media); updater_host_log(b); }
         remove(g_host.temp_cia_path);
         LightLock_Lock(&lock);
         result_.error = UPDATER_ERR_INSTALL;
@@ -1167,18 +1178,13 @@ void Updater::do_install()
 
 void Updater::relaunch()
 {
-    /* Self-relaunch of a title that just overwrote itself is the least-proven
-     * step. NS_RebootToTitle reboots the whole system into the title; it is the
-     * more reliable of the two primitives here because NS_LaunchTitle of the
-     * currently-running title from inside itself is not well defined. Needs an
-     * on-device check (owner-gated). */
-    u64 tid = running_title_id();
-    FS_MediaType media = running_title_media(tid);
-    NS_RebootToTitle((u8)media, tid, 0 /*default appmemtype*/);
-    /* If it returns, fall back to a plain launch+terminate. */
-    u32 procid = 0;
-    NS_LaunchTitle(tid, 0, &procid);
-    NS_TerminateTitle();
+    /* The proven self-update exit (3dsDL software_update.cpp, FBI's
+     * case): set APT's chainloader to this title, then let the game
+     * quit NORMALLY -- closing starts the version just put in place.
+     * (The previous NS_RebootToTitle/LaunchTitle+Terminate approach
+     * was never proven on hardware.) The caller must quit the game
+     * after this returns; see updater.h. */
+    aptSetChainloaderToSelf();
 }
 
 Updater g_updater;

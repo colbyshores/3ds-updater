@@ -122,7 +122,9 @@ void updater_start_install(void);
 void updater_cancel(void);
 
 /* Relaunch the running title so the freshly installed build boots. Only call
- * after updater_status() == ReadyToRelaunch. This does not return on success.
+ * after updater_status() == ReadyToRelaunch. This sets APT's chainloader to
+ * this title and RETURNS: the game must then quit normally, and closing
+ * starts the version just put in place (3dsDL/FBI's proven exit).
  * UNVERIFIED ON HARDWARE: self-relaunch of a title that just overwrote itself
  * is the least-proven part of the updater (see updater_3ds.cpp). */
 void updater_relaunch(void);
