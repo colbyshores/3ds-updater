@@ -362,6 +362,23 @@ int updater_sockopt(void * /*userdata*/, curl_socket_t fd, curlsocktype /*purpos
     return CURL_SOCKOPT_OK;
 }
 
+/* Cancel for every transfer, including the parts no write callback sees
+ * (connect, the TLS handshake, a stalled body): curl calls this at least
+ * about once a second while a transfer runs, and a non-zero return aborts it
+ * with CURLE_ABORTED_BY_CALLBACK. Without it a cancelled CHECK ran on to its
+ * CURLOPT_TIMEOUT (timeout_sec per source, archive.org then GitHub), so a host
+ * that shuts the updater down to take its memory back (shutdown() sets the
+ * flag, then joins) could block for that long. NOT covered: the name lookup.
+ * devkitPro's curl is built --disable-threaded-resolver and this library sets
+ * NOSIGNAL, so getaddrinfo blocks with no callback; a cancel lands after it.
+ * select_update_candidate() checks the flag between sources so a cancel does
+ * not pay a second lookup. */
+int cancel_xferinfo_cb(void *userp, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+{
+    const volatile bool *flag = (const volatile bool *)userp;
+    return (flag && *flag) ? 1 : 0;
+}
+
 /* Streams straight to the SD temp file. Aborts (returns != requested) if the
  * player cancels, the worker is exiting, or a write fails. */
 struct FileSink {
@@ -673,6 +690,9 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, manifest_write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancel_xferinfo_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)&cancel_requested);
     char errbuf[CURL_ERROR_SIZE] = "";
     apply_redirect_policy(curl, errbuf);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)cfg_.timeout_sec);
@@ -810,6 +830,12 @@ bool Updater::select_update_candidate(UpdaterResult *res)
         }
         free(ab.data);
         /* answered but no usable entry -> fall through to GitHub */
+    }
+
+    /* Cancelled during the archive.org fetch: do not start a second
+     * source (its blocking name lookup would delay a host's shutdown). */
+    if (cancel_requested) {
+        return false;
     }
 
     /* ---- FALLBACK: GitHub releases/latest ---- */
@@ -997,6 +1023,9 @@ void Updater::do_install()
             curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write_cb);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancel_xferinfo_cb);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)&cancel_requested);
             apply_redirect_policy(curl, errbuf);
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
             curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
