@@ -339,6 +339,7 @@ struct FileSink {
     FILE  *file;
     u64    written;
     volatile bool *abort_flag;
+    volatile u64 *progress;   /* mirrors written for get_progress readers */
 };
 
 size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
@@ -349,6 +350,7 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
     size_t n = fwrite(ptr, 1, want, s->file);
     if (n != want) return 0;        /* short write -> abort */
     s->written += n;
+    if (s->progress) *s->progress = s->written;
     return n;
 }
 
@@ -879,7 +881,7 @@ void Updater::do_install()
         LightLock_Unlock(&lock);
         return;
     }
-    FileSink sink = { tmp, 0, &cancel_requested };
+    FileSink sink = { tmp, 0, &cancel_requested, &progress_done };
     struct curl_slist *headers = curl_slist_append(nullptr, g_host.user_agent_header);
     curl_easy_setopt(curl, CURLOPT_URL, res.url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -887,7 +889,10 @@ void Updater::do_install()
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)cfg_.timeout_sec);
+    /* No total CURLOPT_TIMEOUT here: cfg_.timeout_sec sizes the small
+     * metadata fetch, and a 245 MB CIA at 3DS WiFi speeds needs minutes.
+     * The connect timeout still applies, and the low-speed guard below
+     * is the stall check (under 1 KB/s for 60 s aborts). */
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
     curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 60L);
