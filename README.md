@@ -70,6 +70,20 @@ player; on yes call `updater_start_install()`, show `updater_get_progress()`, an
 when you reach `ReadyToRelaunch` call `updater_relaunch()`. Call
 `updater_shutdown()` during your normal teardown, before you shut networking down.
 
+**Release it early: it is not free while it sits there.** From `updater_init()`
+until `updater_shutdown()`, the library holds a 4 MiB `socInit` buffer
+(memaligned from the main heap) and a 128 KiB worker stack. On a CIA in 64 MB
+mode that 4.4 MB was enough to run a game out of main heap mid-level (MDK 1.0.3).
+Call `updater_shutdown()` as soon as the check settles (`UpToDate`, `Failed`,
+`Cancelled`) and before any heavy load, not only at exit. While an accepted
+update is downloading, installing, or waiting at `ReadyToRelaunch`, keep the
+game's "start" inputs locked, and handle the relaunch press before any early
+"nothing happened this frame" exit in your menu loop.
+
+`updater_cancel()` aborts an in-flight transfer within about a second (a curl
+progress callback). DNS lookups cannot be cancelled: devkitPro's curl has no
+threaded resolver, so a cancel during `getaddrinfo` lands when it returns.
+
 Every endpoint in `UpdaterHostInfo` is only a default — each can be overridden at
 runtime by the `key=value` config file at `cfg_path`, so a shipped title can be
 retargeted without a rebuild. Unknown keys are ignored, so a newer config never
@@ -92,8 +106,15 @@ nag.
 
 **TLS verification is never disabled.** `CURLOPT_SSL_VERIFYPEER` and
 `CURLOPT_SSL_VERIFYHOST` stay on and a CA bundle is written to `ca_path`. The
-bundled roots in `include/3ds_updater/updater_ca.h` cover the default endpoints;
-replace them if you retarget the endpoints.
+bundled roots in `include/3ds_updater/updater_ca.h` are Go Daddy Root G2 and
+Sectigo R46. As of 2026-12-01, archive.org verifies against them, but
+api.github.com and github.com do **not** (their current chains end at other
+roots), so the GitHub fallback fails TLS until the bundle is widened. If the
+primary host ever changes certificate authority, shipped copies stop updating
+and cannot be repaired through the updater, so ship a wider root set and check
+every endpoint against it before each release. Replace the bundle if you
+retarget the endpoints. A console whose clock is badly wrong fails the check
+with `BADCERT_EXPIRED`/`BADCERT_FUTURE`; that is the clock, not the build.
 
 ## Status: hardware-verified in MDK (2026-11-30)
 
