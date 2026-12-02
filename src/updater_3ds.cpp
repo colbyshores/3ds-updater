@@ -648,8 +648,9 @@ bool Updater::write_ca_bundle()
     if (!f) return false;
     size_t n = strlen(UPDATER_CA_BUNDLE_PEM);
     size_t w = fwrite(UPDATER_CA_BUNDLE_PEM, 1, n, f);
-    fclose(f);
-    return w == n;
+    /* A full SD card fails at the flush: a truncated bundle must not pass. */
+    const bool closed = fclose(f) == 0;
+    return w == n && closed;
 }
 
 /* ---- free space (best effort) ------------------------------------------ *

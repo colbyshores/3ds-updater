@@ -16,7 +16,9 @@ hosts=("$@")
                                   release-assets.githubusercontent.com objects.githubusercontent.com)
 fail=0
 for h in "${hosts[@]}"; do
-    out=$(echo | timeout 30 openssl s_client -connect "$h:443" -servername "$h" \
+    # TLS 1.2: the console's mbedtls (2.28) speaks nothing newer, so the chain a
+    # host serves over 1.2 is the one that must verify.
+    out=$(echo | timeout 30 openssl s_client -tls1_2 -connect "$h:443" -servername "$h" \
           -CAfile "$TMP/bundle.pem" -verify_return_error 2>&1)
     if echo "$out" | grep -q 'Verify return code: 0 (ok)'; then
         echo "ok    $h"
