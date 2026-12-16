@@ -136,10 +136,22 @@ progress, and installing over the running title. Still worth care:
   a filename-keyed dict. Match the entry whose name equals the
   artifact name.
 - **AM refuses same-version installs** (and outdated ones). The archive.org
-  path now compares the item metadata's semantic version and suppresses a
-  same-version or older offer; an AM "already exists" response is treated as
-  up-to-date. Bump the title version every release; the comparison source and
-  the CIA's packed title version must move together.
+  path compares the item's own `metadata.version` with the build's version
+  (`src/updater_policy.h`, `decide_archive`): an item version that is not
+  newer is never offered, and a newer one is offered unless the hosted
+  artifact is the one recorded as installed (or already refused by AM). The
+  recorded artifact is written only from facts: a finished install, or AM
+  answering "already exists", which is reported as up-to-date. Without a
+  usable version the size/mtime identity test is the fallback. Bump the title
+  version every release; the item version and the CIA's packed title version
+  must move together. Upload the CIA first and set the version after it (a
+  version set first only costs an already-installed check for a copy whose
+  recorded artifact is stale).
+- **Read the item version only from the top-level `metadata` object.** The
+  response lists `files` first, and archive.org's derived files (the item
+  torrent, always) carry `"source":"metadata"`; a substring search for
+  `"metadata"` lands there and finds no version (the 2026-12-16 guard did).
+  `tests/` runs the policy on a captured response: `make -C tests`.
 - **No total download timeout.** Failure is a stall: 0 bytes of
   progress for 30 consecutive seconds (`LOW_SPEED_LIMIT=1`,
   `LOW_SPEED_TIME=30`).

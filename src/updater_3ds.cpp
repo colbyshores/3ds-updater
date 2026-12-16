@@ -41,8 +41,20 @@
 #include "3ds_updater/updater.h"
 #include "3ds_updater/updater_ca.h"
 #include "3ds_updater/updater_host.h"
+#include "updater_policy.h"
 
 namespace {
+
+using updater_policy::parse_version;
+using updater_policy::compare_version;
+using updater_policy::json_string;
+using updater_policy::json_object_containing;
+using updater_policy::json_named_object;
+using updater_policy::archive_metadata_version;
+using updater_policy::ArchiveFacts;
+using updater_policy::ArchiveVerdict;
+using updater_policy::decide_archive;
+using updater_policy::archive_direct_url;
 
 /* ---- configuration / endpoints ---------------------------------------- */
 
@@ -161,170 +173,12 @@ void cfg_save(const UpdaterCfg *c)
     fclose(f);
 }
 
-/* ---- version helpers --------------------------------------------------- */
-
-/* Parse "v1.18.3" / "1.18.3" into a triple. Missing fields are 0. Returns
- * false only if nothing numeric was found. */
-bool parse_version(const char *s, int out[3])
-{
-    out[0] = out[1] = out[2] = 0;
-    while (*s == 'v' || *s == 'V' || *s == ' ' || *s == '\t') s++;
-    int field = 0;
-    while (*s && field < 3) {
-        if (*s >= '0' && *s <= '9') {
-            int acc = 0;
-            while (*s >= '0' && *s <= '9') { acc = acc * 10 + (*s - '0'); s++; }
-            out[field++] = acc;
-            if (*s == '.') s++;
-        } else {
-            s++;
-        }
-    }
-    return (out[0] != 0 || out[1] != 0 || out[2] != 0);
-}
-
-/* >0 if a>b, 0 if equal, <0 if a<b (component-wise). */
-int compare_version(const int a[3], const int b[3])
-{
-    for (int i = 0; i < 3; i++)
-        if (a[i] != b[i]) return a[i] - b[i];
-    return 0;
-}
+/* ---- version, JSON and offer policy: updater_policy.h ---------------- */
 
 void local_version(int out[3])
 {
     /* The host owns its version scheme; the library never reads its macros. */
     updater_host_local_version(out);
-}
-
-/* ---- minimal hand-rolled JSON field extraction ------------------------- *
- * No templates, no exceptions, no std::function (audit_c_with_classes is
- * zero-tolerance). These are deliberately small and conservative: they find a
- * "key":"value" pair in a flat object, and the brace span of the object that
- * contains a given substring. They are not a general JSON parser. */
-
-/* Find the value of "key" as a string. Returns true and fills out on the first
- * match after `from`. */
-bool json_string(const char *json, const char *key, char *out, size_t outlen, const char **after)
-{
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *p = strstr(json, pat);
-    while (p) {
-        p += strlen(pat);
-        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-        if (*p == ':') {
-            p++;
-            while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-            if (*p == '"') {
-                p++;
-                size_t i = 0;
-                while (*p && *p != '"' && i + 1 < outlen) {
-                    if (*p == '\\' && p[1]) p++;   /* skip one escape char */
-                    out[i++] = *p++;
-                }
-                out[i] = '\0';
-                if (after) *after = p;
-                return true;
-            }
-            return false;   /* key present but not a string */
-        }
-        p = strstr(p, pat);
-    }
-    return false;
-}
-
-/* Locate the object (brace span) that contains `needle`. Sets [begin,end) to
- * the span (inclusive of the braces) and returns true. */
-bool json_object_containing(const char *json, const char *needle, const char **begin, const char **end)
-{
-    const char *hit = strstr(json, needle);
-    if (!hit) return false;
-    /* scan back to the nearest '{' */
-    const char *b = hit;
-    while (b > json && *b != '{') b--;
-    if (*b != '{') return false;
-    /* scan forward to the matching '}' */
-    int depth = 0;
-    const char *p = b;
-    while (*p) {
-        if (*p == '{') depth++;
-        else if (*p == '}') { depth--; if (depth == 0) { *begin = b; *end = p + 1; return true; } }
-        p++;
-    }
-    return false;
-}
-
-/* Locate the object that is the VALUE of a key: find "key", then the first '{'
- * after it, then its matching '}'. archive.org's metadata is a dict keyed by
- * filename ("files": { "x.cia": { ...meta... } }), so the per-file object is the
- * one that STARTS after the filename key — scanning back from the key would land
- * on the enclosing "files" object and read the wrong file's fields. */
-bool json_object_after_key(const char *json, const char *key, const char **begin, const char **end)
-{
-    char pat[64];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char *hit = strstr(json, pat);
-    if (!hit) return false;
-    const char *b = strchr(hit + strlen(pat), '{');
-    if (!b) return false;
-    int depth = 0;
-    const char *p = b;
-    while (*p) {
-        if (*p == '{') depth++;
-        else if (*p == '}') { depth--; if (depth == 0) { *begin = b; *end = p + 1; return true; } }
-        p++;
-    }
-    return false;
-}
-
-/* Locate, in a JSON list of flat objects (archive.org's "files":
- * [ {"name":"x", ...}, ... ]), the object whose "name" is exactly
- * `name`. json_object_after_key cannot do this: it assumes a dict
- * keyed by filename, so against the real format it returns the NEXT
- * file's object — or nothing when the artifact is last, which is the
- * usual case. Scans the value of each "name": key and brackets the
- * enclosing object. */
-bool json_named_object(const char *json, const char *name, const char **begin, const char **end)
-{
-    const char *p = json;
-    while (p) {
-        char value[128] = "";
-        const char *after = nullptr;
-        const char *hit = strstr(p, "\"name\"");
-        if (!hit) return false;
-        if (!json_string(hit, "name", value, sizeof(value), &after)) return false;
-        if (strcmp(value, name) == 0) {
-            /* the enclosing '{' is the nearest one before the key */
-            const char *b = hit;
-            while (b > json && *b != '{') b--;
-            if (*b != '{') return false;
-            int depth = 0;
-            const char *q = b;
-            while (*q) {
-                if (*q == '{') depth++;
-                else if (*q == '}') { depth--; if (depth == 0) { *begin = b; *end = q + 1; return true; } }
-                q++;
-            }
-            return false;
-        }
-        p = after ? after : hit + 6;
-    }
-    return false;
-}
-
-bool archive_metadata_version(const char *json, char *out, size_t outlen)
-{
-    const char *b = nullptr, *e = nullptr;
-    if (!json_object_after_key(json, "metadata", &b, &e)) return false;
-    size_t span = (size_t)(e - b);
-    char *obj = (char *)malloc(span + 1);
-    if (!obj) return false;
-    memcpy(obj, b, span);
-    obj[span] = '\0';
-    bool found = json_string(obj, "version", out, outlen, nullptr);
-    free(obj);
-    return found;
 }
 
 /* ---- curl write sinks -------------------------------------------------- */
@@ -461,7 +315,6 @@ class Updater {
     void do_install();
     bool fetch(const char *url, ManifestBuf *out, int *http_code);
     bool select_update_candidate(UpdaterResult *res);   /* the failover policy */
-    bool archive_artifact_is_newer(u64 size, u64 mtime);
     void record_installed_artifact(u64 size, u64 mtime);
     bool write_ca_bundle();
     bool sd_has_room(u64 bytes);
@@ -752,24 +605,6 @@ void Updater::record_installed_artifact(u64 size, u64 mtime)
     cfg_save(&cfg_);
 }
 
-/* ---- archive.org artifact newer-than-local policy ---------------------- *
- * This is THE policy point. The item metadata's semantic version is
- * authoritative when present: same-version and older releases are not offered.
- * Artifact identity (size, then mtime) is the fallback when the metadata has no
- * usable version. With no recorded baseline we cannot prove "newer", so we do
- * NOT prompt (avoids a prompt on every boot).
- *
- * To flip the whole updater to "newest across sources", change
- * select_update_candidate() below to query both sources and pick the newest —
- * that is the one-line-ish change the owner asked to keep isolated. */
-bool Updater::archive_artifact_is_newer(u64 size, u64 mtime)
-{
-    if (cfg_.installed_size == 0) return false;          /* no baseline -> stay quiet */
-    if (size != cfg_.installed_size) return true;        /* different artifact */
-    if (mtime != 0 && mtime > cfg_.installed_mtime) return true;
-    return false;
-}
-
 /* ---- the failover policy (single place) -------------------------------- */
 /* archive.org is PRIMARY; GitHub is consulted ONLY when archive.org is
  * unreachable or has no usable artifact entry. The accepted source
@@ -803,43 +638,30 @@ bool Updater::select_update_candidate(UpdaterResult *res)
                 u64 mtime = strtoull(mtime_s, nullptr, 10);
 
                 char version[32] = "";
-                int remote[3] = { local[0], local[1], local[2] };
-                bool have_remote_version =
-                    archive_metadata_version(ab.data, version, sizeof(version)) &&
-                    parse_version(version, remote);
+                ArchiveFacts facts = {};
+                facts.have_version = archive_metadata_version(ab.data, version, sizeof(version)) &&
+                                     parse_version(version, facts.remote);
+                for (int i = 0; i < 3; i++) facts.local[i] = local[i];
+                facts.size = size;
+                facts.mtime = mtime;
+                facts.base_size = cfg_.installed_size;
+                facts.base_mtime = cfg_.installed_mtime;
+                const ArchiveVerdict verdict = decide_archive(facts);
 
-                if (have_remote_version && compare_version(remote, local) <= 0) {
-                    res->source = UpdaterSource::ArchiveOrg;
-                    res->size = size;
-                    res->mtime = mtime;
+                /* Report what archive.org holds even when it is not offered,
+                 * so the host can show the published version. */
+                res->size = size;
+                res->mtime = mtime;
+                snprintf(res->crc32, sizeof(res->crc32), "%s", crc);
+                for (int i = 0; i < 3; i++)
+                    res->remote[i] = facts.have_version ? facts.remote[i] : local[i];
+                if (facts.have_version)
                     snprintf(res->version, sizeof(res->version), "%s", version);
-                    snprintf(res->crc32, sizeof(res->crc32), "%s", crc);
-                    res->remote[0] = remote[0];
-                    res->remote[1] = remote[1];
-                    res->remote[2] = remote[2];
+
+                if (verdict == ArchiveVerdict::Bootstrap)
                     record_installed_artifact(size, mtime);
-                    free(ab.data);
-                    return false;
-                }
 
-                /* Fallback without a usable semantic version: "is it newer"
-                 * is an identity test against the artifact this install was
-                 * built from (recorded on install). With no baseline yet we
-                 * cannot prove newer, so we record the artifact we can see as
-                 * the baseline and stay quiet — this makes the fallback path
-                 * self-consistent (a later maintainer upload differs in
-                 * size/mtime and then prompts) without ever offering a blind
-                 * 284 MB re-download on first boot. To instead offer the
-                 * artifact on first run, return true here (the one-line policy
-                 * change the owner asked to keep isolated). */
-
-                if (cfg_.installed_size == 0 && size != 0) {
-                    record_installed_artifact(size, mtime);
-                    free(ab.data);
-                    return false;
-                }
-
-                if (archive_artifact_is_newer(size, mtime)) {
+                if (verdict == ArchiveVerdict::Offer) {
                     res->source = UpdaterSource::ArchiveOrg;
                     /* Go straight at the item's own server (the metadata's
                      * d1 + dir): the /download/ endpoint answers with a
@@ -848,27 +670,9 @@ bool Updater::select_update_candidate(UpdaterResult *res)
                      * fail (301/302 handling, a second TLS handshake).
                      * No redirect, no hop. The configured URL stays the
                      * fallback when the fields are absent. */
-                    char server[96] = "", dir[128] = "";
-                    json_string(ab.data, "d1", server, sizeof(server), nullptr);
-                    json_string(ab.data, "dir", dir, sizeof(dir), nullptr);
-                    if (server[0] && dir[0]) {
-                        snprintf(res->url, sizeof(res->url), "https://%s%s/%s",
-                                 server, dir, g_host.archive_artifact_name);
-                    } else {
+                    if (!archive_direct_url(ab.data, g_host.archive_artifact_name,
+                                            res->url, sizeof(res->url)))
                         snprintf(res->url, sizeof(res->url), "%s", cfg_.archive_dl);
-                    }
-                    res->size = size;
-                    res->mtime = mtime;
-                    snprintf(res->crc32, sizeof(res->crc32), "%s", crc);
-                    res->remote[0] = local[0];
-                    res->remote[1] = local[1];
-                    res->remote[2] = local[2];
-                    if (have_remote_version) {
-                        snprintf(res->version, sizeof(res->version), "%s", version);
-                        res->remote[0] = remote[0];
-                        res->remote[1] = remote[1];
-                        res->remote[2] = remote[2];
-                    }
                     free(ab.data);
                     return true;
                 }
@@ -1261,7 +1065,7 @@ void Updater::do_install()
     }
 
     /* Record the installed artifact identity so future archive.org checks have
-     * a baseline (see archive_artifact_is_newer). */
+     * a baseline (see updater_policy::decide_archive). */
     record_installed_artifact(res.size, res.mtime);
 
     status_ = UpdaterStatus::ReadyToRelaunch;
