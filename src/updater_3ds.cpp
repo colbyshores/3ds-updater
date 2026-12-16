@@ -69,6 +69,8 @@ constexpr int    DEFAULT_TIMEOUT_SEC = 20;              /* per-source bound */
 /* svcGetProcessInfo type that yields the running process's program/title ID. */
 constexpr u32 PROCESSINFO_PROGRAM_ID = 0x10000;
 
+constexpr Result AM_ALREADY_EXISTS = (Result)0xC8E083FC;
+
 /* ---- updater config (key=value, tolerant, forwards-compatible) --------- */
 
 struct UpdaterCfg {
@@ -311,6 +313,20 @@ bool json_named_object(const char *json, const char *name, const char **begin, c
     return false;
 }
 
+bool archive_metadata_version(const char *json, char *out, size_t outlen)
+{
+    const char *b = nullptr, *e = nullptr;
+    if (!json_object_after_key(json, "metadata", &b, &e)) return false;
+    size_t span = (size_t)(e - b);
+    char *obj = (char *)malloc(span + 1);
+    if (!obj) return false;
+    memcpy(obj, b, span);
+    obj[span] = '\0';
+    bool found = json_string(obj, "version", out, outlen, nullptr);
+    free(obj);
+    return found;
+}
+
 /* ---- curl write sinks -------------------------------------------------- */
 
 struct ManifestBuf {
@@ -446,6 +462,7 @@ class Updater {
     bool fetch(const char *url, ManifestBuf *out, int *http_code);
     bool select_update_candidate(UpdaterResult *res);   /* the failover policy */
     bool archive_artifact_is_newer(u64 size, u64 mtime);
+    void record_installed_artifact(u64 size, u64 mtime);
     bool write_ca_bundle();
     bool sd_has_room(u64 bytes);
 
@@ -728,11 +745,19 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
     return true;
 }
 
+void Updater::record_installed_artifact(u64 size, u64 mtime)
+{
+    cfg_.installed_size = size;
+    cfg_.installed_mtime = mtime;
+    cfg_save(&cfg_);
+}
+
 /* ---- archive.org artifact newer-than-local policy ---------------------- *
- * This is THE policy point. archive.org has no version tag, so its artifact is
- * compared by identity (size, then mtime) against the artifact this install was
- * built from (recorded in updater.cfg on install). With no recorded baseline we
- * cannot prove "newer", so we do NOT prompt (avoids a prompt on every boot).
+ * This is THE policy point. The item metadata's semantic version is
+ * authoritative when present: same-version and older releases are not offered.
+ * Artifact identity (size, then mtime) is the fallback when the metadata has no
+ * usable version. With no recorded baseline we cannot prove "newer", so we do
+ * NOT prompt (avoids a prompt on every boot).
  *
  * To flip the whole updater to "newest across sources", change
  * select_update_candidate() below to query both sources and pick the newest —
@@ -777,22 +802,39 @@ bool Updater::select_update_candidate(UpdaterResult *res)
                 u64 size  = strtoull(size_s, nullptr, 10);
                 u64 mtime = strtoull(mtime_s, nullptr, 10);
 
-                /* Baseline bootstrap. archive.org carries no version tag, so
-                 * "is it newer" is an identity test against the artifact this
-                 * install was built from (recorded on install). With no baseline
-                 * yet we cannot prove newer, so we record the artifact we can
-                 * see as the baseline and stay quiet — this makes the primary
-                 * path self-consistent (a later maintainer upload differs in
+                char version[32] = "";
+                int remote[3] = { local[0], local[1], local[2] };
+                bool have_remote_version =
+                    archive_metadata_version(ab.data, version, sizeof(version)) &&
+                    parse_version(version, remote);
+
+                if (have_remote_version && compare_version(remote, local) <= 0) {
+                    res->source = UpdaterSource::ArchiveOrg;
+                    res->size = size;
+                    res->mtime = mtime;
+                    snprintf(res->version, sizeof(res->version), "%s", version);
+                    snprintf(res->crc32, sizeof(res->crc32), "%s", crc);
+                    res->remote[0] = remote[0];
+                    res->remote[1] = remote[1];
+                    res->remote[2] = remote[2];
+                    record_installed_artifact(size, mtime);
+                    free(ab.data);
+                    return false;
+                }
+
+                /* Fallback without a usable semantic version: "is it newer"
+                 * is an identity test against the artifact this install was
+                 * built from (recorded on install). With no baseline yet we
+                 * cannot prove newer, so we record the artifact we can see as
+                 * the baseline and stay quiet — this makes the fallback path
+                 * self-consistent (a later maintainer upload differs in
                  * size/mtime and then prompts) without ever offering a blind
-                 * 284 MB re-download on first boot. Limitation, inherent to
-                 * archive.org having no version: a player already behind the
-                 * current archive.org build is not prompted until it changes.
-                 * To instead offer the artifact on first run, return true here
-                 * (the one-line policy change the owner asked to keep isolated). */
+                 * 284 MB re-download on first boot. To instead offer the
+                 * artifact on first run, return true here (the one-line policy
+                 * change the owner asked to keep isolated). */
+
                 if (cfg_.installed_size == 0 && size != 0) {
-                    cfg_.installed_size = size;
-                    cfg_.installed_mtime = mtime;
-                    cfg_save(&cfg_);
+                    record_installed_artifact(size, mtime);
                     free(ab.data);
                     return false;
                 }
@@ -818,8 +860,15 @@ bool Updater::select_update_candidate(UpdaterResult *res)
                     res->size = size;
                     res->mtime = mtime;
                     snprintf(res->crc32, sizeof(res->crc32), "%s", crc);
-                    /* no tag: remote triple mirrors local (comparison was identity) */
-                    res->remote[0] = local[0]; res->remote[1] = local[1]; res->remote[2] = local[2];
+                    res->remote[0] = local[0];
+                    res->remote[1] = local[1];
+                    res->remote[2] = local[2];
+                    if (have_remote_version) {
+                        snprintf(res->version, sizeof(res->version), "%s", version);
+                        res->remote[0] = remote[0];
+                        res->remote[1] = remote[1];
+                        res->remote[2] = remote[2];
+                    }
                     free(ab.data);
                     return true;
                 }
@@ -1151,6 +1200,7 @@ void Updater::do_install()
     u8 *chunk = (u8 *)malloc(INSTALL_CHUNK);
     u64 offset = 0;
     bool io_ok = chunk != nullptr;
+    bool already_installed = false;
     size_t n;
     while (io_ok && (n = fread(chunk, 1, INSTALL_CHUNK, tmp)) > 0) {
         if (cancel_requested) { io_ok = false; break; }
@@ -1158,8 +1208,14 @@ void Updater::do_install()
         Result wr = FSFILE_Write(installHandle, &written, offset, chunk, (u32)n, 0);
         if (R_FAILED(wr) || written != n) {
             char b[128];
-            snprintf(b, sizeof(b), "updater: install write failed r=0x%08lX at %llu/%llu\n",
-                     (unsigned long)wr, (unsigned long long)offset, (unsigned long long)n);
+            already_installed = (wr == AM_ALREADY_EXISTS);
+            if (already_installed) {
+                snprintf(b, sizeof(b), "updater: install already exists at %llu/%llu\n",
+                         (unsigned long long)offset, (unsigned long long)n);
+            } else {
+                snprintf(b, sizeof(b), "updater: install write failed r=0x%08lX at %llu/%llu\n",
+                         (unsigned long)wr, (unsigned long long)offset, (unsigned long long)n);
+            }
             updater_host_log(b);
             io_ok = false; break;
         }
@@ -1172,11 +1228,20 @@ void Updater::do_install()
     if (cancel_requested || !io_ok) {
         AM_CancelCIAInstall(installHandle);   /* atomic: no pending title left */
         remove(g_host.temp_cia_path);
-        status_ = cancel_requested ? UpdaterStatus::Cancelled : UpdaterStatus::Failed;
-        if (!cancel_requested) {
+        if (cancel_requested) {
+            status_ = UpdaterStatus::Cancelled;
+        } else if (already_installed) {
+            record_installed_artifact(res.size, res.mtime);
+            LightLock_Lock(&lock);
+            result_.error = UPDATER_ERR_NONE;
+            result_.error_text[0] = '\0';
+            status_ = UpdaterStatus::UpToDate;
+            LightLock_Unlock(&lock);
+        } else {
             LightLock_Lock(&lock);
             result_.error = UPDATER_ERR_INSTALL;
             snprintf(result_.error_text, sizeof(result_.error_text), "install write failed");
+            status_ = UpdaterStatus::Failed;
             LightLock_Unlock(&lock);
         }
         return;
@@ -1197,9 +1262,7 @@ void Updater::do_install()
 
     /* Record the installed artifact identity so future archive.org checks have
      * a baseline (see archive_artifact_is_newer). */
-    cfg_.installed_size = res.size;
-    cfg_.installed_mtime = res.mtime;
-    cfg_save(&cfg_);
+    record_installed_artifact(res.size, res.mtime);
 
     status_ = UpdaterStatus::ReadyToRelaunch;
 }

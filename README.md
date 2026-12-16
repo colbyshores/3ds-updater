@@ -135,9 +135,11 @@ progress, and installing over the running title. Still worth care:
 - **archive.org's metadata is a LIST** of `{"name": ...}` objects, not
   a filename-keyed dict. Match the entry whose name equals the
   artifact name.
-- **AM refuses same-version installs** (and outdated ones). Bump the
-  title version every release; the comparison source and the CIA's
-  packed title version must move together.
+- **AM refuses same-version installs** (and outdated ones). The archive.org
+  path now compares the item metadata's semantic version and suppresses a
+  same-version or older offer; an AM "already exists" response is treated as
+  up-to-date. Bump the title version every release; the comparison source and
+  the CIA's packed title version must move together.
 - **No total download timeout.** Failure is a stall: 0 bytes of
   progress for 30 consecutive seconds (`LOW_SPEED_LIMIT=1`,
   `LOW_SPEED_TIME=30`).
