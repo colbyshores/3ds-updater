@@ -329,6 +329,7 @@ class Updater {
 
     Thread        thread = nullptr;
     LightLock     lock = 0;
+    LightLock     cfg_lock = 0;   /* cfg_ writes + cfg_save: main thread (set_enabled) vs worker */
     volatile bool thread_exit = false;
     volatile bool check_requested = false;
     volatile bool install_requested = false;
@@ -375,6 +376,11 @@ void Updater::thread_loop()
 bool Updater::init()
 {
     if (initialized) return true;
+
+    /* First, before any early return: set_enabled() and get_result() take
+     * these even when the updater stays inert. */
+    LightLock_Init(&lock);
+    LightLock_Init(&cfg_lock);
 
     cfg_load(&cfg_);
     if (!cfg_.checked) {
@@ -428,7 +434,6 @@ bool Updater::init()
         am_ready = true;
     }
 
-    LightLock_Init(&lock);
     thread_exit = false;
     thread = threadCreate(thread_entry, this, WORKER_STACK_SIZE, 0x28, -2, false);
     if (!thread) {
@@ -506,8 +511,10 @@ void Updater::get_progress(u64 *done, u64 *total)
 
 void Updater::set_enabled(int on)
 {
+    LightLock_Lock(&cfg_lock);
     cfg_.checked = on ? 1 : 0;
     cfg_save(&cfg_);
+    LightLock_Unlock(&cfg_lock);
 }
 
 /* ---- CA bundle --------------------------------------------------------- */
@@ -600,9 +607,11 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
 
 void Updater::record_installed_artifact(u64 size, u64 mtime)
 {
+    LightLock_Lock(&cfg_lock);
     cfg_.installed_size = size;
     cfg_.installed_mtime = mtime;
     cfg_save(&cfg_);
+    LightLock_Unlock(&cfg_lock);
 }
 
 /* ---- the failover policy (single place) -------------------------------- */
