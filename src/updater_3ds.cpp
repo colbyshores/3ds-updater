@@ -249,6 +249,44 @@ int cancel_xferinfo_cb(void *userp, curl_off_t, curl_off_t, curl_off_t, curl_off
     return (flag && *flag) ? 1 : 0;
 }
 
+/* ---- measurement (run-data/TODO.md 11.1) ----------------------------------
+ * Integer milliseconds only: R4 bans double in the 3DS build, and curl's
+ * *_TIME_T getinfos are integer microseconds, so every conversion here is an
+ * integer divide by a constant. This runs once per download route and once per
+ * install -- cold worker path, never inside a frame. osGetTime() is libctru's
+ * clock in ms (tools/updater_test/mock: a monotonic host clock). */
+u64 now_ms() { return osGetTime(); }
+u64 ms_since(u64 then) { const u64 n = now_ms(); return n > then ? n - then : 0; }
+
+/* Integer KB/s; 0 when the window is too small to divide by. */
+u64 kbps_of(u64 bytes, u64 ms) { return ms > 0 ? (bytes / 1024) * 1000 / ms : 0; }
+
+/* One route's timings, ms. curl phase times stay -1 when the phase never
+ * happened (no TLS on a plain route, a failure before connect). */
+struct RouteTiming {
+    u64 wall_ms = 0;      /* curl_easy_perform + the final sink flush */
+    u64 open_ms = 0;      /* fopen of the temp file (SD) */
+    u64 close_ms = 0;     /* fclose: flushes stdio's own buffer to the SD */
+    u64 write_ms = 0;     /* fwrite time inside the sink: the SD write share */
+    long long dns_ms = -1, conn_ms = -1, tls_ms = -1, ttfb_ms = -1, total_ms = -1;
+    char ip[48] = "";     /* CURLINFO_PRIMARY_IP (an IPv6 literal fits) */
+};
+
+/* Pull the integer curl timings after a perform. The *_TIME_T values are
+ * microseconds since the request started, -1 when the phase was skipped. */
+void collect_route_timing(CURL *curl, RouteTiming &t)
+{
+    curl_off_t v = -1;
+    if (curl_easy_getinfo(curl, CURLINFO_NAMELOOKUP_TIME_T, &v) == CURLE_OK && v >= 0)    t.dns_ms   = (long long)(v / 1000);
+    if (curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME_T, &v) == CURLE_OK && v >= 0)       t.conn_ms  = (long long)(v / 1000);
+    if (curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME_T, &v) == CURLE_OK && v >= 0)    t.tls_ms   = (long long)(v / 1000);
+    if (curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME_T, &v) == CURLE_OK && v >= 0) t.ttfb_ms  = (long long)(v / 1000);
+    if (curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME_T, &v) == CURLE_OK && v >= 0)         t.total_ms = (long long)(v / 1000);
+    char *ip = nullptr;
+    if (curl_easy_getinfo(curl, CURLINFO_PRIMARY_IP, &ip) == CURLE_OK && ip && ip[0])
+        snprintf(t.ip, sizeof(t.ip), "%s", ip);
+}
+
 /* Streams straight to the SD temp file. Aborts (returns != requested) if the
  * player cancels, the worker is exiting, or a write fails. */
 struct FileSink {
@@ -256,6 +294,7 @@ struct FileSink {
     u64    written;
     volatile bool *abort_flag;
     volatile u64 *progress;   /* mirrors written for get_progress readers */
+    u64    write_ms = 0;      /* time spent in fwrite: the SD write share of the route */
     /* Staging: curl hands over <=16K chunks; flushing 64K at a time
      * quarters the fwrite calls into the SD layer (FBI PR #4's shape). */
     char   stage[64 * 1024];
@@ -263,7 +302,9 @@ struct FileSink {
     bool flush()
     {
         if (staged == 0) return true;
+        const u64 t0 = now_ms();
         size_t n = fwrite(stage, 1, staged, file);
+        write_ms += ms_since(t0);
         if (n != staged) return false;
         staged = 0;
         return true;
@@ -857,6 +898,7 @@ void Updater::do_install()
     CURLcode last_rc = CURLE_FAILED_INIT;
     long last_code = 0;
     u64 written = 0;
+    RouteTiming ok_t;   /* timings of the route that won, for the run summary */
     for (int attempt = 0; attempt < 2 && !downloaded; attempt++) {
         const char *url = routes[attempt];
         if (!url || !url[0]) continue;
@@ -867,7 +909,10 @@ void Updater::do_install()
         CURLcode rc = CURLE_FAILED_INIT;
         long code = 0;
         u64 got = 0;
+        RouteTiming t;
+        const u64 open_t0 = now_ms();
         FILE *tmp = fopen(g_host.temp_cia_path, "wb");
+        t.open_ms = ms_since(open_t0);
         if (!tmp) {
             LightLock_Lock(&lock);
             result_.error = UPDATER_ERR_INSTALL;
@@ -898,16 +943,37 @@ void Updater::do_install()
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
             curl_easy_setopt(curl, CURLOPT_CAINFO, cfg_.ca_path);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+            const u64 perf_t0 = now_ms();
             rc = curl_easy_perform(curl);
             if (rc == CURLE_OK && !sink.flush()) rc = CURLE_WRITE_ERROR;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+            t.wall_ms  = ms_since(perf_t0);   /* includes the final sink flush */
+            t.write_ms = sink.write_ms;
+            collect_route_timing(curl, t);
             curl_slist_free_all(headers);
             curl_easy_cleanup(curl);
             got = sink.written;
         }
+        const u64 close_t0 = now_ms();
         fclose(tmp);
+        t.close_ms = ms_since(close_t0);
         last_rc = rc; last_code = code; written = got;
-        if (rc == CURLE_OK && code == 200) { downloaded = true; break; }
+        /* 11.1 measurement: one line per route attempt, won or failed. wall ms
+         * minus wms is receive + decrypt (the cipher runs inside curl) plus
+         * curl/stdio overhead; dns/conn/tls/ttfb are curl's own phase marks. */
+        {
+            char logbuf[224];
+            snprintf(logbuf, sizeof(logbuf),
+                     "updater: route %d rc=%d http=%ld bytes=%llu ms=%llu kbps=%llu wms=%llu open=%llu close=%llu dns=%lld conn=%lld tls=%lld ttfb=%lld ip=%s\n",
+                     attempt, (int)rc, code,
+                     (unsigned long long)got, (unsigned long long)t.wall_ms,
+                     (unsigned long long)kbps_of(got, t.wall_ms),
+                     (unsigned long long)t.write_ms, (unsigned long long)t.open_ms,
+                     (unsigned long long)t.close_ms,
+                     t.dns_ms, t.conn_ms, t.tls_ms, t.ttfb_ms, t.ip[0] ? t.ip : "-");
+            updater_host_log(logbuf);
+        }
+        if (rc == CURLE_OK && code == 200) { downloaded = true; ok_t = t; break; }
         {
             char logbuf[224];
             snprintf(logbuf, sizeof(logbuf),
@@ -1014,11 +1080,21 @@ void Updater::do_install()
     u64 offset = 0;
     bool io_ok = chunk != nullptr;
     bool already_installed = false;
-    size_t n;
-    while (io_ok && (n = fread(chunk, 1, INSTALL_CHUNK, tmp)) > 0) {
+    /* 11.1 measurement: split the install into reading the temp file back
+     * (SD read) and FSFILE_Write into AM. Integer ms, cold path. */
+    const u64 inst_t0 = now_ms();
+    u64 read_ms = 0, am_ms = 0;
+    size_t n = 0;
+    while (io_ok) {
+        const u64 rt = now_ms();
+        n = fread(chunk, 1, INSTALL_CHUNK, tmp);
+        read_ms += ms_since(rt);
+        if (n == 0) break;
         if (cancel_requested) { io_ok = false; break; }
         u32 written = 0;
+        const u64 wt = now_ms();
         Result wr = FSFILE_Write(installHandle, &written, offset, chunk, (u32)n, 0);
+        am_ms += ms_since(wt);
         if (R_FAILED(wr) || written != n) {
             char b[128];
             already_installed = (wr == AM_ALREADY_EXISTS);
@@ -1037,6 +1113,28 @@ void Updater::do_install()
     }
     free(chunk);
     fclose(tmp);
+    const u64 install_ms = ms_since(inst_t0);
+    {
+        char b[160];
+        snprintf(b, sizeof(b), "updater: install bytes=%llu ms=%llu read_ms=%llu am_ms=%llu\n",
+                 (unsigned long long)offset, (unsigned long long)install_ms,
+                 (unsigned long long)read_ms, (unsigned long long)am_ms);
+        updater_host_log(b);
+    }
+    /* 11.1 per-run summary: the winning route's download numbers plus the
+     * install. write_ms is the download's SD fwrite share; am_ms is the
+     * install's AM write. */
+    {
+        char b[224];
+        snprintf(b, sizeof(b),
+                 "updater: stats bytes=%llu ms=%llu kbps=%llu write_ms=%llu conn=%lld tls=%lld ttfb=%lld ip=%s http=%ld install_ms=%llu read_ms=%llu am_ms=%llu\n",
+                 (unsigned long long)written, (unsigned long long)ok_t.wall_ms,
+                 (unsigned long long)kbps_of(written, ok_t.wall_ms),
+                 (unsigned long long)ok_t.write_ms, ok_t.conn_ms, ok_t.tls_ms, ok_t.ttfb_ms,
+                 ok_t.ip[0] ? ok_t.ip : "-", last_code,
+                 (unsigned long long)install_ms, (unsigned long long)read_ms, (unsigned long long)am_ms);
+        updater_host_log(b);
+    }
 
     if (cancel_requested || !io_ok) {
         AM_CancelCIAInstall(installHandle);   /* atomic: no pending title left */
