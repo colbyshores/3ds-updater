@@ -303,6 +303,7 @@ struct FileSink {
     u64    written;
     volatile bool *abort_flag;
     volatile u64 *progress;   /* mirrors written for get_progress readers */
+    LightLock *plock = nullptr;  /* the updater's lock: a u64 store can tear on ARM11 */
     u64    write_ms = 0;      /* time spent in fwrite: the SD write share of the route */
     /* Staging: curl hands over <=16K chunks; flushing 64K at a time
      * quarters the fwrite calls into the SD layer (FBI PR #4's shape). */
@@ -316,6 +317,10 @@ struct FileSink {
         write_ms += ms_since(t0);
         if (n != staged) return false;
         staged = 0;
+        if (progress) {   /* publish at flush granularity (64K), under the updater lock */
+            if (plock) { LightLock_Lock(plock); *progress = written; LightLock_Unlock(plock); }
+            else *progress = written;
+        }
         return true;
     }
 };
@@ -337,8 +342,7 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
         if (s->staged == sizeof(s->stage) && !s->flush()) return 0;
     }
     s->written += want;
-    if (s->progress) *s->progress = s->written;
-    return want;
+    return want;   /* progress is published in flush(), under the updater lock */
 }
 
 /* ---- multi-connection range download + SD writer thread (TODO 11.2/11.3) --
@@ -401,14 +405,16 @@ struct WriterCtx {
     volatile bool ready = false;         /* handle opened + pre-sized (or write_error) */
     volatile bool write_error = false;
     volatile bool exit_writer = false;
-    volatile u64  written_done = 0;      /* bytes on the SD, monotonic, only after a good write */
-    volatile u64  write_ms = 0;
-    volatile u64  wait_ms = 0;
-    volatile int  calls = 0;
-    u64         prealloc_ms = 0;
-    u64         close_ms = 0;
+    volatile bool close_error = false;   /* FSFILE_Close failed: the bytes may not be on the card */
+    u64  written_done = 0;               /* bytes on the SD, monotonic, only after a good write — under lock */
+    u64  write_ms = 0;                   /* writer-only until the join; the worker reads after it */
+    u64  wait_ms = 0;
+    int  calls = 0;
+    u64  prealloc_ms = 0;
+    u64  close_ms = 0;
     const volatile bool *cancel = nullptr;   /* the updater's cancel flag */
-    volatile u64 *progress_out = nullptr;    /* the updater's progress_done */
+    /* Progress is NOT published here: the writer never touches the updater's progress_done. The worker
+     * pulls written_done under this lock and publishes it under the updater's own lock (see download_multi). */
 };
 
 struct DlPart {
@@ -428,11 +434,19 @@ struct DlPart {
     long  http = 0;                  /* final response status (after redirects) */
     bool  content_range_ok = false;
     bool  range_bad = false;         /* server ignored or mis-specified the range */
-    long long ttfb_ms = -1, conn_ms = -1, tls_ms = -1;
+    long long ttfb_ms = -1, conn_ms = -1, tls_ms = -1, dns_ms = -1;
     char  ip[48] = "";
 };
 
 Result open_sd_file_handle(const char *path, u32 flags, Handle *out);   /* defined below */
+
+/* Cross-thread flags are one-byte and single-writer, but ARM11 MPCore is weakly ordered: publish and
+ * take them with acquire/release atomics rather than trusting volatile alone. u64 counters cannot use a
+ * byte atomic and tear on ARM11, so every cross-thread read of written_done happens under WriterCtx::lock;
+ * the plain stats (write_ms/wait_ms/calls/prealloc_ms/close_ms) are written only by the writer and read
+ * only after threadJoin, which is itself the synchronisation point. */
+inline bool flag_get(const volatile bool *f) { return __atomic_load_n(f, __ATOMIC_ACQUIRE); }
+inline void flag_set(volatile bool *f, bool v) { __atomic_store_n(f, v, __ATOMIC_RELEASE); }
 
 /* Writer thread body: open + pre-size the temp file, then place every filled
  * buffer at its absolute offset until exit_writer. R1: the entry does
@@ -453,10 +467,10 @@ void writer_loop(WriterCtx *w)
         char b[96];
         snprintf(b, sizeof b, "updater: writer open/setsize failed r=0x%08lX\n", (unsigned long)r);
         updater_host_log(b);
-        w->write_error = true;
+        flag_set(&w->write_error, true);
     }
-    w->ready = true;
-    while (!w->exit_writer) {
+    flag_set(&w->ready, true);
+    while (!flag_get(&w->exit_writer)) {
         int take = -1;
         LightLock_Lock(&w->lock);
         for (int i = 0; i < w->nbufs; i++)
@@ -475,17 +489,18 @@ void writer_loop(WriterCtx *w)
                            : (Result)0xC8804464;
         w->write_ms += ms_since(wt);
         w->calls++;
-        if (R_FAILED(wr) || wr_bytes != b->len) {
-            if (!w->write_error) {
-                char msg[128];
-                snprintf(msg, sizeof msg, "updater: writer SD write failed r=0x%08lX at %llu/%u\n",
-                         (unsigned long)wr, (unsigned long long)b->offset, b->len);
-                updater_host_log(msg);
-            }
-            w->write_error = true;
-        } else {
+        /* a short success (R_SUCCEEDED with written < len) is a failed write: the file would have a hole */
+        const bool good = R_SUCCEEDED(wr) && wr_bytes == b->len;
+        if (good) {
+            LightLock_Lock(&w->lock);
             w->written_done += b->len;
-            if (w->progress_out) *w->progress_out = w->written_done;
+            LightLock_Unlock(&w->lock);
+        } else if (!flag_get(&w->write_error)) {
+            char msg[128];
+            snprintf(msg, sizeof msg, "updater: writer SD write failed r=0x%08lX at %llu/%u (wrote %u)\n",
+                     (unsigned long)wr, (unsigned long long)b->offset, b->len, wr_bytes);
+            updater_host_log(msg);
+            flag_set(&w->write_error, true);
         }
         LightLock_Lock(&w->lock);
         b->state = 0;
@@ -493,8 +508,14 @@ void writer_loop(WriterCtx *w)
     }
     if (have_h) {
         const u64 ct = now_ms();
-        FSFILE_Close(h);
+        const Result cr = FSFILE_Close(h);
         w->close_ms = ms_since(ct);
+        if (R_FAILED(cr)) {
+            char b[96];
+            snprintf(b, sizeof b, "updater: writer close failed r=0x%08lX\n", (unsigned long)cr);
+            updater_host_log(b);
+            flag_set(&w->close_error, true);
+        }
     }
 }
 
@@ -522,7 +543,7 @@ bool dl_acquire(WriterCtx *w, DlPart *p)
             }
         }
         LightLock_Unlock(&w->lock);
-        if (*p->cancel || *p->exit_flag || w->write_error) return false;
+        if (*p->cancel || *p->exit_flag || flag_get(&w->write_error)) return false;
         svcSleepThread((s64)DL_POLL_MS * 1000 * 1000);
     }
 }
@@ -544,7 +565,10 @@ size_t part_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
 {
     DlPart *p = (DlPart *)userp;
     size_t want = size * nmemb;
-    if (*p->cancel || *p->exit_flag || p->w->write_error) return 0;
+    if (*p->cancel || *p->exit_flag || flag_get(&p->w->write_error)) return 0;
+    /* The headers are fully validated before the body starts: a 206 without a strict Content-Range, or
+     * more bytes than this part's range, cannot be placed at the agreed offset — refuse it outright. */
+    if (!p->content_range_ok || p->got + want > p->len) return 0;
     while (want > 0) {
         if (!p->buf && !dl_acquire(p->w, p)) return 0;
         size_t room = DL_BUF_SIZE - p->buf_used;
@@ -576,9 +600,27 @@ size_t part_header_cb(char *line, size_t size, size_t nmemb, void *userp)
         return 0;                                        /* never receive a body we cannot place */
     }
     if (p->http == 206 && n > 13 && strncasecmp(line, "Content-Range", 13) == 0) {
-        const char *slash = (const char *)memchr(line, '/', n);
-        const u64 total = slash ? strtoull(slash + 1, nullptr, 10) : 0;
-        if (total == p->total) { p->content_range_ok = true; return n; }
+        /* Strict: "Content-Range: bytes <start>-<end>/<total>" and EXACTLY this part's span and the
+         * artifact total. Suffix forms, other units, a wrong span or a wrong total are refusals — those
+         * bytes would land at an offset the server never agreed to. */
+        const char *c = line + 13;
+        while (*c == ':' || *c == ' ' || *c == '\t') c++;
+        bool ok = false;
+        if (strncasecmp(c, "bytes", 5) == 0 && c[5] == ' ') {
+            char *ep = nullptr;
+            const char *sbegin = c + 6;
+            const unsigned long long s0 = strtoull(sbegin, &ep, 10);
+            if (ep && ep != sbegin && *ep == '-') {
+                const char *dbegin = ep + 1;
+                const unsigned long long e0 = strtoull(dbegin, &ep, 10);
+                if (ep && ep != dbegin && *ep == '/') {
+                    const char *tbegin = ep + 1;
+                    const unsigned long long tot = strtoull(tbegin, &ep, 10);
+                    ok = ep != tbegin && tot == p->total && s0 == p->start && e0 == p->start + p->len - 1;
+                }
+            }
+        }
+        if (ok) { p->content_range_ok = true; return n; }
         p->range_bad = true;
         return 0;
     }
@@ -590,7 +632,7 @@ size_t part_header_cb(char *line, size_t size, size_t nmemb, void *userp)
 int dl_xferinfo(void *up, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 {
     DlPart *p = (DlPart *)up;
-    return (*p->cancel || *p->exit_flag || p->w->write_error) ? 1 : 0;
+    return (*p->cancel || *p->exit_flag || flag_get(&p->w->write_error)) ? 1 : 0;
 }
 
 /* ---- the updater ------------------------------------------------------- */
@@ -616,7 +658,8 @@ class Updater {
     void do_check();
     void do_install();
     bool fetch(const char *url, ManifestBuf *out, int *http_code);
-    MultiResult download_multi(const char *url, u64 size, RouteTiming &t);
+    MultiResult download_multi(const char *url, u64 size, RouteTiming &t,
+                               CURLcode *out_rc, long *out_http);
     bool select_update_candidate(UpdaterResult *res);   /* the failover policy */
     void record_installed_artifact(u64 size, u64 mtime);
     bool write_ca_bundle();
@@ -808,8 +851,12 @@ void Updater::get_result(UpdaterResult *out)
 
 void Updater::get_progress(u64 *done, u64 *total)
 {
+    /* The worker publishes progress under this lock (single-stream sink flush, multi drain loop);
+     * readers take the same lock so a u64 cannot tear on ARM11. */
+    LightLock_Lock(&lock);
     if (done)  *done  = progress_done;
     if (total) *total = progress_total;
+    LightLock_Unlock(&lock);
 }
 
 void Updater::set_enabled(int on)
@@ -1132,15 +1179,23 @@ Result open_sd_file_handle(const char *path, u32 flags, Handle *out)
  * single stream, same route), MULTI_CANCELLED on cancel/exit, MULTI_FAILED
  * for everything else (caller: next route). Always joins the writer and frees
  * the pool before returning. */
-MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
+MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
+                                    CURLcode *out_rc, long *out_http)
 {
+    *out_rc = CURLE_OK; *out_http = 0;
     int nparts = cfg_.connections;
     if (nparts > DL_MAX_PARTS) nparts = DL_MAX_PARTS;
 
-    /* One download runs at a time (the worker is serial), so one static ctx. */
+    /* One download runs at a time (the worker is serial), so one static ctx. Every field is reset
+     * explicitly — WriterCtx holds a LightLock and default member initializers, so no memset. */
     static WriterCtx wctx;
     WriterCtx &w = wctx;
-    memset(&w, 0, sizeof w);
+    w.nbufs = 0;
+    w.total_size = 0;
+    flag_set(&w.ready, false); flag_set(&w.write_error, false);
+    flag_set(&w.exit_writer, false); flag_set(&w.close_error, false);
+    w.written_done = 0; w.write_ms = 0; w.wait_ms = 0; w.calls = 0;
+    w.prealloc_ms = 0; w.close_ms = 0;
 
     /* Buffer pool: parts+1 slots. On allocation failure, shed parts before
      * giving up on multi entirely — a slow download beats a failed one. */
@@ -1163,7 +1218,6 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
     }
     w.total_size = size;
     w.cancel = &cancel_requested;
-    w.progress_out = &progress_done;
     LightLock_Init(&w.lock);
 
     Thread wt = threadCreate(writer_entry, &w, WRITER_STACK_SIZE, 0x28, -2, false);
@@ -1174,30 +1228,41 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
     }
     /* Wait for the writer's open + pre-size (a local SD op; only cancel/exit
      * can bound it). */
-    while (!w.ready) {
+    while (!flag_get(&w.ready)) {
         if (cancel_requested || thread_exit) {
-            w.exit_writer = true;
+            flag_set(&w.exit_writer, true);
             threadJoin(wt, U64_MAX); threadFree(wt);
             for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
             return MULTI_CANCELLED;
         }
         svcSleepThread((s64)DL_POLL_MS * 1000 * 1000);
     }
-    if (w.write_error) {
-        w.exit_writer = true;
+    if (flag_get(&w.write_error)) {   /* open or FSFILE_SetSize failed */
+        flag_set(&w.exit_writer, true);
         threadJoin(wt, U64_MAX); threadFree(wt);
         for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+        *out_rc = CURLE_WRITE_ERROR;
         return MULTI_FAILED;
     }
 
     DlPart part[DL_MAX_PARTS];
     CURLM *m = curl_multi_init();
     if (!m) {
-        w.exit_writer = true;
+        flag_set(&w.exit_writer, true);
         threadJoin(wt, U64_MAX); threadFree(wt);
         for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+        *out_rc = CURLE_OUT_OF_MEMORY;
         return MULTI_NA;
     }
+
+    /* Progress ownership: the writer NEVER touches the updater's progress_done. The worker pulls
+     * written_done under the writer lock and publishes it under the updater lock, monotonic, at
+     * least every poll — so get_progress() sees one consistent, never-decreasing number. */
+    auto publish = [&](u64 wd) {
+        LightLock_Lock(&lock);
+        if (wd > progress_done) progress_done = wd;
+        LightLock_Unlock(&lock);
+    };
 
     /* Balanced contiguous ranges, 64-bit safe: the first `rem` parts take one
      * extra byte. */
@@ -1248,7 +1313,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
     bool aborted = false;
     const u64 wall_t0 = now_ms();
     if (!init_ok) {
-        aborted = true;   /* cleanup below; the result comes out MULTI_NA via all_ok=false */
+        aborted = true;   /* cleanup below; the result comes out via all_ok=false */
     } else {
         int running = 0;
         do {
@@ -1272,11 +1337,15 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
                 if (curl_easy_getinfo(q->easy, CURLINFO_CONNECT_TIME_T, &v) == CURLE_OK && v >= 0) q->conn_ms = (long long)(v / 1000);
                 v = -1;
                 if (curl_easy_getinfo(q->easy, CURLINFO_APPCONNECT_TIME_T, &v) == CURLE_OK && v >= 0) q->tls_ms = (long long)(v / 1000);
+                v = -1;
+                if (curl_easy_getinfo(q->easy, CURLINFO_NAMELOOKUP_TIME_T, &v) == CURLE_OK && v >= 0) q->dns_ms = (long long)(v / 1000);
                 char *ip = nullptr;
                 if (curl_easy_getinfo(q->easy, CURLINFO_PRIMARY_IP, &ip) == CURLE_OK && ip && ip[0])
                     snprintf(q->ip, sizeof(q->ip), "%s", ip);
             }
-            if (cancel_requested || thread_exit || w.write_error) { aborted = true; break; }
+            LightLock_Lock(&w.lock); const u64 wd_now = w.written_done; LightLock_Unlock(&w.lock);
+            publish(wd_now);
+            if (cancel_requested || thread_exit || flag_get(&w.write_error)) { aborted = true; break; }
             for (int i = 0; i < nparts; i++)
                 if (part[i].range_bad) { aborted = true; break; }
             if (aborted) break;
@@ -1284,21 +1353,41 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
         } while (running > 0);
     }
 
-    /* Validate every part before believing a byte of it. */
+    /* Validate every part before believing a byte of it, and log each bad part with its REAL curl
+     * code, http status, byte count and curl's error text — the first bad part's failure is carried
+     * out for the summary line, so the fallback never reports a guessed rc=56/http=0. */
     bool all_ok = !aborted && init_ok;
     bool range_unsupported = false;
+    bool bad_reported = false;
     for (int i = 0; i < nparts; i++) {
-        if (part[i].range_bad) range_unsupported = true;
-        if (!part[i].done || part[i].rc != CURLE_OK || part[i].http != 206 ||
-            !part[i].content_range_ok || part[i].got != part[i].len)
-            all_ok = false;
+        DlPart &q = part[i];
+        if (q.range_bad) range_unsupported = true;
+        const bool good = q.done && q.rc == CURLE_OK && q.http == 206 &&
+                          q.content_range_ok && q.got == q.len;
+        if (good) continue;
+        all_ok = false;
+        char b[256];
+        snprintf(b, sizeof b, "updater: multi part %d rc=%d http=%ld got=%llu/%llu err=%s\n",
+                 i, (int)q.rc, q.http, (unsigned long long)q.got, (unsigned long long)q.len,
+                 q.errbuf[0] ? q.errbuf : "(none)");
+        updater_host_log(b);
+        if (!bad_reported) {
+            *out_rc = q.done ? q.rc : CURLE_RECV_ERROR;
+            *out_http = q.http;
+            bad_reported = true;
+        }
     }
     if (all_ok) {
         for (int i = 0; i < nparts; i++)
             if (part[i].buf_used > 0) dl_enqueue(&w, &part[i], (u32)part[i].buf_used);
-        while (w.written_done < size && !w.write_error && !cancel_requested && !thread_exit)
+        u64 wd = 0;
+        for (;;) {
+            LightLock_Lock(&w.lock); wd = w.written_done; LightLock_Unlock(&w.lock);
+            publish(wd);
+            if (wd >= size || flag_get(&w.write_error) || cancel_requested || thread_exit) break;
             svcSleepThread((s64)DL_POLL_MS * 1000 * 1000);
-        if (w.write_error || w.written_done != size) all_ok = false;
+        }
+        if (wd != size) all_ok = false;
     }
 
     for (int i = 0; i < added; i++) {
@@ -1310,6 +1399,18 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
         if (part[i].headers) curl_slist_free_all(part[i].headers);
     }
 
+    /* The writer owns the SD handle until it is joined: signal exit, join, and only THEN read its
+     * stats (threadJoin is the synchronisation point) and honour a failed close — bytes the card
+     * never committed are not a completed download. */
+    flag_set(&w.exit_writer, true);
+    threadJoin(wt, U64_MAX);
+    threadFree(wt);
+    for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+    if (flag_get(&w.close_error)) {
+        all_ok = false;
+        if (!bad_reported) { *out_rc = CURLE_WRITE_ERROR; *out_http = 206; bad_reported = true; }
+    }
+
     /* Aggregated timing for the route line: worst phase across parts, first ip. */
     t.parts = init_ok ? nparts : 0;
     t.open_ms = w.prealloc_ms;
@@ -1318,6 +1419,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
     t.w_wait_ms = w.wait_ms;
     t.w_calls = w.calls;
     for (int i = 0; i < nparts; i++) {
+        if (part[i].dns_ms  > t.dns_ms)  t.dns_ms  = part[i].dns_ms;
         if (part[i].ttfb_ms > t.ttfb_ms) t.ttfb_ms = part[i].ttfb_ms;
         if (part[i].conn_ms > t.conn_ms) t.conn_ms = part[i].conn_ms;
         if (part[i].tls_ms  > t.tls_ms)  t.tls_ms  = part[i].tls_ms;
@@ -1325,14 +1427,10 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
     }
     t.wall_ms = ms_since(wall_t0);
 
-    w.exit_writer = true;
-    threadJoin(wt, U64_MAX);
-    threadFree(wt);
-    for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
-
     if (cancel_requested || thread_exit) return MULTI_CANCELLED;
     if (range_unsupported)               return MULTI_RANGE_UNSUPPORTED;
     if (!all_ok)                         return MULTI_FAILED;
+    *out_rc = CURLE_OK; *out_http = 206;
     return MULTI_OK;
 }
 
@@ -1345,8 +1443,10 @@ void Updater::do_install()
     res = result_;
     LightLock_Unlock(&lock);
 
+    LightLock_Lock(&lock);
     progress_total = res.size;
     progress_done = 0;
+    LightLock_Unlock(&lock);
     status_ = UpdaterStatus::Downloading;
 
     /* Free-space precheck against the known size (best effort). */
@@ -1377,7 +1477,7 @@ void Updater::do_install()
         if (!url || !url[0]) continue;
         if (attempt > 0 && strcmp(url, routes[0]) == 0) break;
         remove(g_host.temp_cia_path);
-        progress_done = 0;
+        LightLock_Lock(&lock); progress_done = 0; LightLock_Unlock(&lock);
         /* 11.2/11.3: with a known, big-enough artifact and connections>=2, try
          * the multi-connection range download on this route first. MULTI_NA
          * (not eligible / resources unavailable) and MULTI_RANGE_UNSUPPORTED
@@ -1385,7 +1485,9 @@ void Updater::do_install()
          * route; MULTI_FAILED moves to the next route like any dead route. */
         if (cfg_.connections >= 2 && res.size >= DL_MIN_MULTI) {
             RouteTiming mt;
-            const MultiResult mr = download_multi(url, res.size, mt);
+            CURLcode mrc = CURLE_OK;
+            long mhttp = 0;
+            const MultiResult mr = download_multi(url, res.size, mt, &mrc, &mhttp);
             if (mr == MULTI_OK) {
                 downloaded = true; written = res.size; ok_t = mt;
                 last_rc = CURLE_OK; last_code = 206;
@@ -1402,14 +1504,22 @@ void Updater::do_install()
                 break;
             }
             if (mr == MULTI_CANCELLED) break;   /* settled by the cancel check below the loop */
+            if (cancel_requested || thread_exit) break;   /* a cancel never falls back */
             if (mr == MULTI_FAILED) {
-                last_rc = CURLE_RECV_ERROR; last_code = 0;
-                updater_host_log("updater: download route failed (multi)\n");
-                continue;
-            }
-            if (mr == MULTI_RANGE_UNSUPPORTED)
+                /* The route is not necessarily dead — only the multi attempt failed (a server that
+                 * 500s or mis-slices one range can still serve the whole file). Fall back to the
+                 * SAME route's single stream, carrying the real curl code/http so a final failure
+                 * reports what actually happened. */
+                last_rc = mrc; last_code = mhttp;
+                updater_host_log("updater: multi failed, single stream on the same route\n");
+            } else if (mr == MULTI_RANGE_UNSUPPORTED) {
                 updater_host_log("updater: route ignores ranges, single stream\n");
-            /* MULTI_NA: fall through to the single-stream path unchanged */
+            }
+            /* MULTI_NA (not eligible / resources unavailable — logged at the cause) falls through
+             * too. Either way the temp file may hold partial range data: remove it and count
+             * progress from zero so the percent never walks backwards. */
+            remove(g_host.temp_cia_path);
+            LightLock_Lock(&lock); progress_done = 0; LightLock_Unlock(&lock);
         }
         char errbuf[CURL_ERROR_SIZE] = "";
         CURLcode rc = CURLE_FAILED_INIT;
@@ -1420,6 +1530,9 @@ void Updater::do_install()
         FILE *tmp = fopen(g_host.temp_cia_path, "wb");
         t.open_ms = ms_since(open_t0);
         if (!tmp) {
+            /* A multi attempt may have pre-sized the temp file with FSFILE_SetSize; a failed fopen
+             * must not leave that hole on the card. */
+            remove(g_host.temp_cia_path);
             LightLock_Lock(&lock);
             result_.error = UPDATER_ERR_INSTALL;
             snprintf(result_.error_text, sizeof(result_.error_text), "cannot open temp file");
@@ -1429,7 +1542,7 @@ void Updater::do_install()
         }
         CURL *curl = curl_easy_init();
         if (curl) {
-            FileSink sink = { tmp, 0, &cancel_requested, &progress_done };
+            FileSink sink = { tmp, 0, &cancel_requested, &progress_done, &lock };
             struct curl_slist *headers = curl_slist_append(nullptr, g_host.user_agent_header);
             curl_easy_setopt(curl, CURLOPT_URL, url);
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -1494,7 +1607,25 @@ void Updater::do_install()
     if (!downloaded) {
         remove(g_host.temp_cia_path);
         LightLock_Lock(&lock);
-        result_.error = (last_code != 0 && last_code != 200) ? UPDATER_ERR_HTTP : UPDATER_ERR_TLS;
+        /* Classify by the REAL curl failure, not by what is missing from the http code: a route that
+         * 500s is HTTP, a refused connection is not a certificate problem, and a transfer that died
+         * mid-body is an incomplete download. last_rc carries the multi attempt's real code too
+         * (download_multi reports the first bad part), so a failed multi+fallback pair is honest. */
+        UpdaterError err;
+        if (last_code != 0 && last_code != 200)                err = UPDATER_ERR_HTTP;
+        else switch (last_rc) {
+            case CURLE_SSL_CONNECT_ERROR: case CURLE_SSL_CERTPROBLEM:
+            case CURLE_SSL_CIPHER: case CURLE_SSL_CACERT_BADFILE:
+            case CURLE_SSL_CACERT: case CURLE_USE_SSL_FAILED:
+            case CURLE_SSL_ISSUER_ERROR:                       err = UPDATER_ERR_TLS; break;
+            case CURLE_COULDNT_RESOLVE_PROXY:
+            case CURLE_COULDNT_RESOLVE_HOST:                   err = UPDATER_ERR_DNS; break;
+            case CURLE_COULDNT_CONNECT:                        err = UPDATER_ERR_NO_NETWORK; break;
+            case CURLE_OPERATION_TIMEDOUT: case CURLE_RECV_ERROR:
+            case CURLE_PARTIAL_FILE:                           err = UPDATER_ERR_SHORT_READ; break;
+            default:                                           err = UPDATER_ERR_TLS; break;
+        }
+        result_.error = err;
         snprintf(result_.error_text, sizeof(result_.error_text), "download failed");
         status_ = UpdaterStatus::Failed;
         LightLock_Unlock(&lock);
@@ -1615,7 +1746,7 @@ void Updater::do_install()
             io_ok = false; break;
         }
         offset += n;
-        progress_done = offset;
+        LightLock_Lock(&lock); progress_done = offset; LightLock_Unlock(&lock);
     }
     free(chunk);
     fclose(tmp);
