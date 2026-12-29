@@ -309,6 +309,7 @@ struct FileSink {
      * quarters the fwrite calls into the SD layer (FBI PR #4's shape). */
     char   stage[64 * 1024];
     size_t staged = 0;
+    u64    landed = 0;      /* bytes actually written to the card: what progress publishes */
     bool flush()
     {
         if (staged == 0) return true;
@@ -316,12 +317,17 @@ struct FileSink {
         size_t n = fwrite(stage, 1, staged, file);
         write_ms += ms_since(t0);
         if (n != staged) return false;
+        landed += staged;
         staged = 0;
         if (progress) {   /* publish at flush granularity (64K), under the updater lock, monotonic:
                           * a same-route fallback restarts this stream at 0 and must not walk the
-                          * player's percent backwards. */
-            if (plock) { LightLock_Lock(plock); if (written > *progress) *progress = written; LightLock_Unlock(plock); }
-            else if (written > *progress) *progress = written;
+                          * player's percent backwards. Publish LANDED, not `written`: `written` runs
+                          * ahead of the stage by the current callback's bytes, so when the total is
+                          * an exact multiple of the stage the final flush() early-returns and a
+                          * `written`-based publish would leave progress one callback short of the
+                          * whole file. */
+            if (plock) { LightLock_Lock(plock); if (landed > *progress) *progress = landed; LightLock_Unlock(plock); }
+            else if (landed > *progress) *progress = landed;
         }
         return true;
     }
@@ -611,10 +617,15 @@ size_t part_header_cb(char *line, size_t size, size_t nmemb, void *userp)
         return 0;                                        /* never receive a body we cannot place */
     }
     if (p->http == 206 && n > 13 && strncasecmp(line, "Content-Range", 13) == 0) {
-        /* Strict: the exact token "Content-Range" + spaces + ':' + spaces + "bytes <start>-<end>/<total>",
+        /* A header merely STARTING with the token is a different field — "Content-Range-Foo" is an
+         * extension, not our header: ignore it (it must not abort a well-formed 206 that carries a
+         * real Content-Range too). RFC 7230 allows no whitespace before the colon, so the colon must
+         * follow the token exactly. */
+        if (line[13] != ':') return n;
+        /* Strict: the exact token "Content-Range:" + spaces + "bytes <start>-<end>/<total>",
          * the span EXACTLY this part's and the total the artifact's, and nothing after the total but
-         * whitespace. "Content-Range-Foo", a wrong unit, a suffix range, trailing garbage or an
-         * oversized line are refusals — those bytes would land at an offset the server never agreed
+         * whitespace. A wrong unit, a suffix range, trailing garbage or an oversized line are
+         * refusals — those bytes would land at an offset the server never agreed
          * to. Parse a NUL-terminated bounded copy: the callback line is not terminated and the
          * network owns it; strtoull must never run past the buffer. */
         char hdr[128];
@@ -1436,6 +1447,14 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
             if (!bad_reported) { *out_rc = CURLE_WRITE_ERROR; *out_http = 206; bad_reported = true; }
         }
     }
+    /* Late writer death the part audit cannot see: the loop aborted on write_error AFTER every part
+     * had already looked individually good (done + 206 + complete), so no part was bad, the drain
+     * never ran, and out_rc would leave as the initial CURLE_OK — a route failure reported as rc=0
+     * that the final classification would blame on TLS. Same honest code as the drain path. */
+    if (!all_ok && !bad_reported && flag_get(&w.write_error)) {
+        *out_rc = CURLE_WRITE_ERROR; *out_http = 206; bad_reported = true;
+        updater_host_log("updater: multi writer died after the parts validated; the tail never landed\n");
+    }
 
     for (int i = 0; i < added; i++) {
         curl_multi_remove_handle(m, part[i].easy);
@@ -1558,7 +1577,11 @@ void Updater::do_install()
                  * SAME route's single stream, carrying the real curl code/http so a final failure
                  * reports what actually happened. */
                 last_rc = mrc; last_code = mhttp;
-                updater_host_log("updater: multi failed, single stream on the same route\n");
+                {   char mb[96];
+                    snprintf(mb, sizeof mb, "updater: multi failed rc=%d http=%ld, single stream on the same route\n",
+                             (int)mrc, mhttp);
+                    updater_host_log(mb);
+                }
             } else if (mr == MULTI_RANGE_UNSUPPORTED) {
                 updater_host_log("updater: route ignores ranges, single stream\n");
             }
