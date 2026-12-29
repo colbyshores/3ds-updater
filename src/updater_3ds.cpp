@@ -37,6 +37,7 @@
 #include <stdint.h>
 #include <sys/statvfs.h>
 #include <sys/stat.h>
+#include <strings.h>
 
 #include "3ds_updater/updater.h"
 #include "3ds_updater/updater_ca.h"
@@ -88,6 +89,7 @@ constexpr Result AM_ALREADY_EXISTS = (Result)0xC8E083FC;
 struct UpdaterCfg {
     int   checked;                 /* opt-in master switch (default 0) */
     int   timeout_sec;             /* per-source network bound */
+    int   connections;             /* parallel range downloads, clamped 1..4 (default 2) */
     char  archive_meta[256];
     char  archive_dl[512];
     char  github[256];
@@ -100,6 +102,7 @@ void cfg_set_defaults(UpdaterCfg *c)
 {
     c->checked = 0;
     c->timeout_sec = DEFAULT_TIMEOUT_SEC;
+    c->connections = 2;            /* Old 3DS memory safety: 2 parts by default (see README) */
     snprintf(c->archive_meta, sizeof(c->archive_meta), "%s", g_host.archive_meta_url);
     snprintf(c->archive_dl,   sizeof(c->archive_dl),   "%s", g_host.archive_dl_url);
     snprintf(c->github,       sizeof(c->github),       "%s", g_host.github_url);
@@ -133,6 +136,7 @@ void cfg_parse_line(UpdaterCfg *c, char *line)
 
     if      (strcmp(key, "checked") == 0)          c->checked = atoi(val) ? 1 : 0;
     else if (strcmp(key, "timeout_sec") == 0)      { int t = atoi(val); if (t > 0) c->timeout_sec = t; }
+    else if (strcmp(key, "connections") == 0)      { int n = atoi(val); if (n < 1) n = 1; if (n > 4) n = 4; c->connections = n; }
     else if (strcmp(key, "archive_url") == 0)      snprintf(c->archive_meta, sizeof(c->archive_meta), "%s", val);
     else if (strcmp(key, "archive_download_url") == 0) snprintf(c->archive_dl, sizeof(c->archive_dl), "%s", val);
     else if (strcmp(key, "github_url") == 0)       snprintf(c->github, sizeof(c->github), "%s", val);
@@ -162,6 +166,8 @@ void cfg_save(const UpdaterCfg *c)
     fprintf(f, "# checked=1 opts in to update checking on boot (default 0).\n");
     fprintf(f, "checked=%d\n", c->checked);
     fprintf(f, "timeout_sec=%d\n", c->timeout_sec);
+    fprintf(f, "# connections=1..4 parallel HTTP range downloads of the CIA (default 2; 1 = single stream).\n");
+    fprintf(f, "connections=%d\n", c->connections);
     fprintf(f, "# remote endpoints (override to reuse this updater for another title).\n");
     fprintf(f, "archive_url=%s\n", c->archive_meta);
     fprintf(f, "archive_download_url=%s\n", c->archive_dl);
@@ -265,9 +271,12 @@ u64 kbps_of(u64 bytes, u64 ms) { return ms > 0 ? (bytes / 1024) * 1000 / ms : 0;
  * happened (no TLS on a plain route, a failure before connect). */
 struct RouteTiming {
     u64 wall_ms = 0;      /* curl_easy_perform + the final sink flush */
-    u64 open_ms = 0;      /* fopen of the temp file (SD) */
-    u64 close_ms = 0;     /* fclose: flushes stdio's own buffer to the SD */
-    u64 write_ms = 0;     /* fwrite time inside the sink: the SD write share */
+    u64 open_ms = 0;      /* fopen of the temp file (SD); multi: the writer's open+SetSize */
+    u64 close_ms = 0;     /* fclose: flushes stdio's own buffer to the SD; multi: the writer's close */
+    u64 write_ms = 0;     /* fwrite time inside the sink: the SD write share; multi: the writer's */
+    int parts = 0;        /* multi: the number of range connections (0 = single stream) */
+    u64 w_wait_ms = 0;    /* multi: writer time waiting for a filled buffer */
+    int w_calls = 0;      /* multi: writer FSFILE_Write calls */
     long long dns_ms = -1, conn_ms = -1, tls_ms = -1, ttfb_ms = -1, total_ms = -1;
     char ip[48] = "";     /* CURLINFO_PRIMARY_IP (an IPv6 literal fits) */
 };
@@ -332,6 +341,258 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
     return want;
 }
 
+/* ---- multi-connection range download + SD writer thread (TODO 11.2/11.3) --
+ *
+ * WHY: one connection is bounded by receive-window / RTT (48 KB over ~100 ms is
+ * about 480 KB/s), and the single-stream path writes the SD while it is NOT
+ * receiving. archive.org answers HTTP range requests, and the owner's PC
+ * measurement (run-data/TODO.md 11) got ~3x the single-stream rate from four
+ * parallel parts of the same file.
+ *
+ * SHAPE (all on the existing worker thread except the writer):
+ *  - N contiguous byte ranges, one curl easy handle per range, driven by ONE
+ *    curl_multi on the worker thread (no extra receiver threads).
+ *  - ONE writer thread owns the raw SD file handle: it opens the temp file
+ *    (FS_OPEN_WRITE|FS_OPEN_CREATE), pre-sizes it to the exact artifact size
+ *    (FSFILE_SetSize), then places each full buffer at its absolute offset with
+ *    FSFILE_Write. Receive and write overlap; the file is still written exactly
+ *    once and the installed title is still untouched until the whole file is
+ *    down (11.6's atomicity is kept).
+ *  - Handoff is a small pool of DL_BUF_SIZE buffers under a LightLock; both
+ *    sides wait with short svcSleepThread polls that re-check cancel / thread
+ *    exit / write_error (no busy-spin; a 2 ms poll is noise against a 256 KiB
+ *    SD write).
+ *
+ * MEMORY (Old 3DS, the game keeps ~10 MiB of main heap):
+ *   soc buffer 4 MiB + worker 128 KiB (both existing) + writer 64 KiB
+ *   + buffer pool (parts+1) x 256 KiB  (2 parts: 768 KiB, 4 parts: 1.25 MiB)
+ *   + one extra TLS session per added connection (mbedtls state, roughly
+ *     150-250 KiB each, honest estimate not measured). Default connections=2;
+ *   4 is the tested ceiling (cfg clamps). If the pool cannot be allocated the
+ *   download degrades to the single-stream path, it never fails from that.
+ *
+ * RANGE SAFETY: a part's header callback aborts the transfer unless the FINAL
+ * response (after any redirects) is 206 with a Content-Range total matching
+ * the artifact size — a server that ignores Range and answers 200 is detected
+ * before any body byte can corrupt the part layout, and the caller falls back
+ * to the legacy single-stream path on that same route.
+ */
+
+constexpr size_t DL_BUF_SIZE  = 256 * 1024;      /* one pool buffer */
+constexpr int    DL_MAX_PARTS = 4;               /* cfg clamps connections to this */
+constexpr int    DL_MIN_MULTI = 1024 * 1024;     /* never split smaller than 1 MiB */
+constexpr u32    WRITER_STACK_SIZE = 64 * 1024;  /* FS call + one log line; no TLS */
+constexpr int    DL_POLL_MS   = 2;               /* both wait polls */
+
+enum MultiResult { MULTI_NA = 0, MULTI_OK, MULTI_FAILED, MULTI_RANGE_UNSUPPORTED, MULTI_CANCELLED };
+
+struct DlBuf {
+    char         *data;
+    volatile int  state;      /* 0 free, 1 filled (writer pending), 2 in use */
+    u64           offset;
+    u32           len;
+};
+
+struct WriterCtx {
+    DlBuf     bufs[DL_MAX_PARTS + 1];
+    int       nbufs = 0;
+    LightLock lock = 0;
+    u64       total_size = 0;
+    volatile bool ready = false;         /* handle opened + pre-sized (or write_error) */
+    volatile bool write_error = false;
+    volatile bool exit_writer = false;
+    volatile u64  written_done = 0;      /* bytes on the SD, monotonic, only after a good write */
+    volatile u64  write_ms = 0;
+    volatile u64  wait_ms = 0;
+    volatile int  calls = 0;
+    u64         prealloc_ms = 0;
+    u64         close_ms = 0;
+    const volatile bool *cancel = nullptr;   /* the updater's cancel flag */
+    volatile u64 *progress_out = nullptr;    /* the updater's progress_done */
+};
+
+struct DlPart {
+    WriterCtx *w = nullptr;
+    const volatile bool *cancel = nullptr;
+    const volatile bool *exit_flag = nullptr;
+    CURL   *easy = nullptr;
+    struct curl_slist *headers = nullptr;
+    char    errbuf[CURL_ERROR_SIZE];
+    u64   start = 0, len = 0, got = 0, enqueued = 0;
+    u64   total = 0;                 /* artifact size (Content-Range check) */
+    char *buf = nullptr;             /* current pool buffer, borrowed */
+    int   buf_idx = -1;
+    size_t buf_used = 0;
+    bool  done = false;
+    CURLcode rc = CURLE_FAILED_INIT;
+    long  http = 0;                  /* final response status (after redirects) */
+    bool  content_range_ok = false;
+    bool  range_bad = false;         /* server ignored or mis-specified the range */
+    long long ttfb_ms = -1, conn_ms = -1, tls_ms = -1;
+    char  ip[48] = "";
+};
+
+Result open_sd_file_handle(const char *path, u32 flags, Handle *out);   /* defined below */
+
+/* Writer thread body: open + pre-size the temp file, then place every filled
+ * buffer at its absolute offset until exit_writer. R1: the entry does
+ * updater_host_thread_init() first (see writer_entry). */
+void writer_loop(WriterCtx *w)
+{
+    Handle h = 0;
+    bool have_h = false;
+    const u64 t0 = now_ms();
+    Result r = open_sd_file_handle(g_host.temp_cia_path, FS_OPEN_WRITE | FS_OPEN_CREATE, &h);
+    if (R_SUCCEEDED(r)) {
+        r = FSFILE_SetSize(h, w->total_size);
+        if (R_SUCCEEDED(r)) have_h = true;
+        else FSFILE_Close(h);
+    }
+    w->prealloc_ms = ms_since(t0);
+    if (!have_h) {
+        char b[96];
+        snprintf(b, sizeof b, "updater: writer open/setsize failed r=0x%08lX\n", (unsigned long)r);
+        updater_host_log(b);
+        w->write_error = true;
+    }
+    w->ready = true;
+    while (!w->exit_writer) {
+        int take = -1;
+        LightLock_Lock(&w->lock);
+        for (int i = 0; i < w->nbufs; i++)
+            if (w->bufs[i].state == 1) { w->bufs[i].state = 2; take = i; break; }
+        LightLock_Unlock(&w->lock);
+        if (take < 0) {
+            const u64 wt = now_ms();
+            svcSleepThread((s64)DL_POLL_MS * 1000 * 1000);
+            w->wait_ms += ms_since(wt);
+            continue;
+        }
+        DlBuf *b = &w->bufs[take];
+        u32 wr_bytes = 0;
+        const u64 wt = now_ms();
+        Result wr = have_h ? FSFILE_Write(h, &wr_bytes, b->offset, b->data, b->len, 0)
+                           : (Result)0xC8804464;
+        w->write_ms += ms_since(wt);
+        w->calls++;
+        if (R_FAILED(wr) || wr_bytes != b->len) {
+            if (!w->write_error) {
+                char msg[128];
+                snprintf(msg, sizeof msg, "updater: writer SD write failed r=0x%08lX at %llu/%u\n",
+                         (unsigned long)wr, (unsigned long long)b->offset, b->len);
+                updater_host_log(msg);
+            }
+            w->write_error = true;
+        } else {
+            w->written_done += b->len;
+            if (w->progress_out) *w->progress_out = w->written_done;
+        }
+        LightLock_Lock(&w->lock);
+        b->state = 0;
+        LightLock_Unlock(&w->lock);
+    }
+    if (have_h) {
+        const u64 ct = now_ms();
+        FSFILE_Close(h);
+        w->close_ms = ms_since(ct);
+    }
+}
+
+void writer_entry(void *p)
+{
+    /* R1 (AGENTS.md): FPSCR is per-thread; this worker touches no float math
+     * itself, but the FS service calls and the log path must not inherit a
+     * surprise mode either. Same idiom as the updater worker. */
+    updater_host_thread_init();
+    writer_loop((WriterCtx *)p);
+}
+
+/* Take a free pool buffer for a part, waiting in short polls. False when the
+ * download is being torn down (cancel / exit / a writer error). */
+bool dl_acquire(WriterCtx *w, DlPart *p)
+{
+    for (;;) {
+        LightLock_Lock(&w->lock);
+        for (int i = 0; i < w->nbufs; i++) {
+            if (w->bufs[i].state == 0) {
+                w->bufs[i].state = 2;
+                p->buf_idx = i; p->buf = w->bufs[i].data; p->buf_used = 0;
+                LightLock_Unlock(&w->lock);
+                return true;
+            }
+        }
+        LightLock_Unlock(&w->lock);
+        if (*p->cancel || *p->exit_flag || w->write_error) return false;
+        svcSleepThread((s64)DL_POLL_MS * 1000 * 1000);
+    }
+}
+
+/* Hand the part's buffer to the writer queue at its absolute offset. */
+void dl_enqueue(WriterCtx *w, DlPart *p, u32 len)
+{
+    DlBuf *b = &w->bufs[p->buf_idx];
+    b->offset = p->start + p->enqueued;
+    b->len = len;
+    p->enqueued += len;
+    LightLock_Lock(&w->lock);
+    b->state = 1;
+    LightLock_Unlock(&w->lock);
+    p->buf = nullptr; p->buf_idx = -1; p->buf_used = 0;
+}
+
+size_t part_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
+{
+    DlPart *p = (DlPart *)userp;
+    size_t want = size * nmemb;
+    if (*p->cancel || *p->exit_flag || p->w->write_error) return 0;
+    while (want > 0) {
+        if (!p->buf && !dl_acquire(p->w, p)) return 0;
+        size_t room = DL_BUF_SIZE - p->buf_used;
+        size_t take = want < room ? want : room;
+        memcpy(p->buf + p->buf_used, ptr, take);
+        p->buf_used += take;
+        p->got += take;
+        want -= take;
+        if (p->buf_used == DL_BUF_SIZE) dl_enqueue(p->w, p, (u32)DL_BUF_SIZE);
+    }
+    return size * nmemb;
+}
+
+/* Track the final status line and validate Content-Range on the fly: a 200
+ * (Range ignored) or a wrong total aborts BEFORE any body byte arrives, so a
+ * part can never be written at the wrong offset. 3xx redirects pass through. */
+size_t part_header_cb(char *line, size_t size, size_t nmemb, void *userp)
+{
+    DlPart *p = (DlPart *)userp;
+    size_t n = size * nmemb;
+    if (n >= 5 && strncmp(line, "HTTP/", 5) == 0) {
+        p->http = 0;
+        p->content_range_ok = false;
+        const char *sp = (const char *)memchr(line, ' ', n);
+        if (sp) p->http = strtol(sp + 1, nullptr, 10);
+        if (p->http == 206) return n;
+        if (p->http >= 300 && p->http < 400) return n;   /* a redirect: the next status line decides */
+        if (p->http == 200) p->range_bad = true;
+        return 0;                                        /* never receive a body we cannot place */
+    }
+    if (p->http == 206 && n > 13 && strncasecmp(line, "Content-Range", 13) == 0) {
+        const char *slash = (const char *)memchr(line, '/', n);
+        const u64 total = slash ? strtoull(slash + 1, nullptr, 10) : 0;
+        if (total == p->total) { p->content_range_ok = true; return n; }
+        p->range_bad = true;
+        return 0;
+    }
+    return n;
+}
+
+/* Cancel for every part: the updater's flags plus a writer error (a dead SD
+ * write must stop the receiving too, not fill buffers nobody drains). */
+int dl_xferinfo(void *up, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+{
+    DlPart *p = (DlPart *)up;
+    return (*p->cancel || *p->exit_flag || p->w->write_error) ? 1 : 0;
+}
+
 /* ---- the updater ------------------------------------------------------- */
 
 class Updater {
@@ -355,6 +616,7 @@ class Updater {
     void do_check();
     void do_install();
     bool fetch(const char *url, ManifestBuf *out, int *http_code);
+    MultiResult download_multi(const char *url, u64 size, RouteTiming &t);
     bool select_update_candidate(UpdaterResult *res);   /* the failover policy */
     void record_installed_artifact(u64 size, u64 mtime);
     bool write_ca_bundle();
@@ -863,6 +1125,217 @@ Result open_sd_file_handle(const char *path, u32 flags, Handle *out)
     return FSUSER_OpenFileDirectly(out, ARCHIVE_SDMC, empty, p, flags, 0);
 }
 
+/* ---- the multi-connection receiver (worker thread) ---------------------- *
+ * N range parts on one curl_multi + the SD writer thread. Returns MULTI_NA
+ * when resources are unavailable (caller: single stream, same route),
+ * MULTI_RANGE_UNSUPPORTED when the server refused to honour ranges (caller:
+ * single stream, same route), MULTI_CANCELLED on cancel/exit, MULTI_FAILED
+ * for everything else (caller: next route). Always joins the writer and frees
+ * the pool before returning. */
+MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t)
+{
+    int nparts = cfg_.connections;
+    if (nparts > DL_MAX_PARTS) nparts = DL_MAX_PARTS;
+
+    /* One download runs at a time (the worker is serial), so one static ctx. */
+    static WriterCtx wctx;
+    WriterCtx &w = wctx;
+    memset(&w, 0, sizeof w);
+
+    /* Buffer pool: parts+1 slots. On allocation failure, shed parts before
+     * giving up on multi entirely — a slow download beats a failed one. */
+    bool pool_ok = false;
+    while (nparts >= 2) {
+        w.nbufs = nparts + 1;
+        pool_ok = true;
+        for (int i = 0; i < w.nbufs; i++) {
+            w.bufs[i].data = (char *)malloc(DL_BUF_SIZE);
+            w.bufs[i].state = 0;
+            if (!w.bufs[i].data) { pool_ok = false; break; }
+        }
+        if (pool_ok) break;
+        for (int i = 0; i <= nparts; i++) { free(w.bufs[i].data); w.bufs[i].data = nullptr; }
+        nparts--;
+    }
+    if (!pool_ok) {
+        updater_host_log("updater: multi buffers unavailable, single stream\n");
+        return MULTI_NA;
+    }
+    w.total_size = size;
+    w.cancel = &cancel_requested;
+    w.progress_out = &progress_done;
+    LightLock_Init(&w.lock);
+
+    Thread wt = threadCreate(writer_entry, &w, WRITER_STACK_SIZE, 0x28, -2, false);
+    if (!wt) {
+        for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+        updater_host_log("updater: writer thread create failed, single stream\n");
+        return MULTI_NA;
+    }
+    /* Wait for the writer's open + pre-size (a local SD op; only cancel/exit
+     * can bound it). */
+    while (!w.ready) {
+        if (cancel_requested || thread_exit) {
+            w.exit_writer = true;
+            threadJoin(wt, U64_MAX); threadFree(wt);
+            for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+            return MULTI_CANCELLED;
+        }
+        svcSleepThread((s64)DL_POLL_MS * 1000 * 1000);
+    }
+    if (w.write_error) {
+        w.exit_writer = true;
+        threadJoin(wt, U64_MAX); threadFree(wt);
+        for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+        return MULTI_FAILED;
+    }
+
+    DlPart part[DL_MAX_PARTS];
+    CURLM *m = curl_multi_init();
+    if (!m) {
+        w.exit_writer = true;
+        threadJoin(wt, U64_MAX); threadFree(wt);
+        for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+        return MULTI_NA;
+    }
+
+    /* Balanced contiguous ranges, 64-bit safe: the first `rem` parts take one
+     * extra byte. */
+    const u64 base = size / (u64)nparts;
+    const u64 rem  = size % (u64)nparts;
+    u64 start = 0;
+    int added = 0;
+    bool init_ok = true;
+    for (int i = 0; i < nparts && init_ok; i++) {
+        DlPart &q = part[i];
+        q.w = &w; q.cancel = &cancel_requested; q.exit_flag = &thread_exit;
+        q.total = size;
+        q.start = start;
+        q.len = base + (u64)(i < (int)rem ? 1 : 0);
+        start += q.len;
+        q.easy = curl_easy_init();
+        if (!q.easy) { init_ok = false; break; }
+        char range[64];
+        snprintf(range, sizeof range, "%llu-%llu",
+                 (unsigned long long)q.start, (unsigned long long)(q.start + q.len - 1));
+        q.headers = curl_slist_append(nullptr, g_host.user_agent_header);
+        curl_easy_setopt(q.easy, CURLOPT_URL, url);
+        curl_easy_setopt(q.easy, CURLOPT_HTTPHEADER, q.headers);
+        curl_easy_setopt(q.easy, CURLOPT_RANGE, range);
+        curl_easy_setopt(q.easy, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
+        curl_easy_setopt(q.easy, CURLOPT_BUFFERSIZE, 64L * 1024L);
+        curl_easy_setopt(q.easy, CURLOPT_WRITEFUNCTION, part_write_cb);
+        curl_easy_setopt(q.easy, CURLOPT_WRITEDATA, &q);
+        curl_easy_setopt(q.easy, CURLOPT_HEADERFUNCTION, part_header_cb);
+        curl_easy_setopt(q.easy, CURLOPT_HEADERDATA, &q);
+        curl_easy_setopt(q.easy, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(q.easy, CURLOPT_XFERINFOFUNCTION, dl_xferinfo);
+        curl_easy_setopt(q.easy, CURLOPT_XFERINFODATA, &q);
+        apply_redirect_policy(q.easy, q.errbuf);
+        curl_easy_setopt(q.easy, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
+        curl_easy_setopt(q.easy, CURLOPT_LOW_SPEED_LIMIT, 1L);
+        curl_easy_setopt(q.easy, CURLOPT_LOW_SPEED_TIME, 30L);
+        curl_easy_setopt(q.easy, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+        curl_easy_setopt(q.easy, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(q.easy, CURLOPT_SSL_VERIFYHOST, 2L);
+        curl_easy_setopt(q.easy, CURLOPT_CAINFO, cfg_.ca_path);
+        curl_easy_setopt(q.easy, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(q.easy, CURLOPT_PRIVATE, (void *)&q);
+        curl_multi_add_handle(m, q.easy);
+        added++;
+    }
+
+    bool aborted = false;
+    const u64 wall_t0 = now_ms();
+    if (!init_ok) {
+        aborted = true;   /* cleanup below; the result comes out MULTI_NA via all_ok=false */
+    } else {
+        int running = 0;
+        do {
+            curl_multi_perform(m, &running);
+            struct CURLMsg *msg = nullptr;
+            int mq = 0;
+            while ((msg = curl_multi_info_read(m, &mq)) != nullptr) {
+                if (msg->msg != CURLMSG_DONE) continue;
+                char *priv = nullptr;
+                curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &priv);
+                DlPart *q = (DlPart *)priv;
+                if (!q) continue;
+                q->done = true;
+                q->rc = msg->data.result;
+                long code = 0;
+                curl_easy_getinfo(q->easy, CURLINFO_RESPONSE_CODE, &code);
+                q->http = code;
+                curl_off_t v = -1;
+                if (curl_easy_getinfo(q->easy, CURLINFO_STARTTRANSFER_TIME_T, &v) == CURLE_OK && v >= 0) q->ttfb_ms = (long long)(v / 1000);
+                v = -1;
+                if (curl_easy_getinfo(q->easy, CURLINFO_CONNECT_TIME_T, &v) == CURLE_OK && v >= 0) q->conn_ms = (long long)(v / 1000);
+                v = -1;
+                if (curl_easy_getinfo(q->easy, CURLINFO_APPCONNECT_TIME_T, &v) == CURLE_OK && v >= 0) q->tls_ms = (long long)(v / 1000);
+                char *ip = nullptr;
+                if (curl_easy_getinfo(q->easy, CURLINFO_PRIMARY_IP, &ip) == CURLE_OK && ip && ip[0])
+                    snprintf(q->ip, sizeof(q->ip), "%s", ip);
+            }
+            if (cancel_requested || thread_exit || w.write_error) { aborted = true; break; }
+            for (int i = 0; i < nparts; i++)
+                if (part[i].range_bad) { aborted = true; break; }
+            if (aborted) break;
+            if (running) curl_multi_wait(m, nullptr, 0, 100, nullptr);
+        } while (running > 0);
+    }
+
+    /* Validate every part before believing a byte of it. */
+    bool all_ok = !aborted && init_ok;
+    bool range_unsupported = false;
+    for (int i = 0; i < nparts; i++) {
+        if (part[i].range_bad) range_unsupported = true;
+        if (!part[i].done || part[i].rc != CURLE_OK || part[i].http != 206 ||
+            !part[i].content_range_ok || part[i].got != part[i].len)
+            all_ok = false;
+    }
+    if (all_ok) {
+        for (int i = 0; i < nparts; i++)
+            if (part[i].buf_used > 0) dl_enqueue(&w, &part[i], (u32)part[i].buf_used);
+        while (w.written_done < size && !w.write_error && !cancel_requested && !thread_exit)
+            svcSleepThread((s64)DL_POLL_MS * 1000 * 1000);
+        if (w.write_error || w.written_done != size) all_ok = false;
+    }
+
+    for (int i = 0; i < added; i++) {
+        curl_multi_remove_handle(m, part[i].easy);
+    }
+    curl_multi_cleanup(m);
+    for (int i = 0; i < nparts; i++) {
+        if (part[i].easy) curl_easy_cleanup(part[i].easy);
+        if (part[i].headers) curl_slist_free_all(part[i].headers);
+    }
+
+    /* Aggregated timing for the route line: worst phase across parts, first ip. */
+    t.parts = init_ok ? nparts : 0;
+    t.open_ms = w.prealloc_ms;
+    t.close_ms = w.close_ms;
+    t.write_ms = w.write_ms;
+    t.w_wait_ms = w.wait_ms;
+    t.w_calls = w.calls;
+    for (int i = 0; i < nparts; i++) {
+        if (part[i].ttfb_ms > t.ttfb_ms) t.ttfb_ms = part[i].ttfb_ms;
+        if (part[i].conn_ms > t.conn_ms) t.conn_ms = part[i].conn_ms;
+        if (part[i].tls_ms  > t.tls_ms)  t.tls_ms  = part[i].tls_ms;
+        if (t.ip[0] == '\0' && part[i].ip[0]) snprintf(t.ip, sizeof t.ip, "%s", part[i].ip);
+    }
+    t.wall_ms = ms_since(wall_t0);
+
+    w.exit_writer = true;
+    threadJoin(wt, U64_MAX);
+    threadFree(wt);
+    for (int i = 0; i < w.nbufs; i++) free(w.bufs[i].data);
+
+    if (cancel_requested || thread_exit) return MULTI_CANCELLED;
+    if (range_unsupported)               return MULTI_RANGE_UNSUPPORTED;
+    if (!all_ok)                         return MULTI_FAILED;
+    return MULTI_OK;
+}
+
 /* ---- install pass ------------------------------------------------------ */
 
 void Updater::do_install()
@@ -905,6 +1378,39 @@ void Updater::do_install()
         if (attempt > 0 && strcmp(url, routes[0]) == 0) break;
         remove(g_host.temp_cia_path);
         progress_done = 0;
+        /* 11.2/11.3: with a known, big-enough artifact and connections>=2, try
+         * the multi-connection range download on this route first. MULTI_NA
+         * (not eligible / resources unavailable) and MULTI_RANGE_UNSUPPORTED
+         * both fall through to the legacy single-stream path on this SAME
+         * route; MULTI_FAILED moves to the next route like any dead route. */
+        if (cfg_.connections >= 2 && res.size >= DL_MIN_MULTI) {
+            RouteTiming mt;
+            const MultiResult mr = download_multi(url, res.size, mt);
+            if (mr == MULTI_OK) {
+                downloaded = true; written = res.size; ok_t = mt;
+                last_rc = CURLE_OK; last_code = 206;
+                char logbuf[320];
+                snprintf(logbuf, sizeof logbuf,
+                         "updater: route %d rc=0 http=206 bytes=%llu ms=%llu kbps=%llu wms=%llu open=%llu close=%llu dns=%lld conn=%lld tls=%lld ttfb=%lld ip=%s parts=%d wq=%llu wcalls=%d\n",
+                         attempt, (unsigned long long)written, (unsigned long long)mt.wall_ms,
+                         (unsigned long long)kbps_of(written, mt.wall_ms),
+                         (unsigned long long)mt.write_ms, (unsigned long long)mt.open_ms,
+                         (unsigned long long)mt.close_ms,
+                         mt.dns_ms, mt.conn_ms, mt.tls_ms, mt.ttfb_ms, mt.ip[0] ? mt.ip : "-",
+                         mt.parts, (unsigned long long)mt.w_wait_ms, mt.w_calls);
+                updater_host_log(logbuf);
+                break;
+            }
+            if (mr == MULTI_CANCELLED) break;   /* settled by the cancel check below the loop */
+            if (mr == MULTI_FAILED) {
+                last_rc = CURLE_RECV_ERROR; last_code = 0;
+                updater_host_log("updater: download route failed (multi)\n");
+                continue;
+            }
+            if (mr == MULTI_RANGE_UNSUPPORTED)
+                updater_host_log("updater: route ignores ranges, single stream\n");
+            /* MULTI_NA: fall through to the single-stream path unchanged */
+        }
         char errbuf[CURL_ERROR_SIZE] = "";
         CURLcode rc = CURLE_FAILED_INIT;
         long code = 0;
@@ -1125,14 +1631,15 @@ void Updater::do_install()
      * install. write_ms is the download's SD fwrite share; am_ms is the
      * install's AM write. */
     {
-        char b[224];
+        char b[320];
         snprintf(b, sizeof(b),
-                 "updater: stats bytes=%llu ms=%llu kbps=%llu write_ms=%llu conn=%lld tls=%lld ttfb=%lld ip=%s http=%ld install_ms=%llu read_ms=%llu am_ms=%llu\n",
+                 "updater: stats bytes=%llu ms=%llu kbps=%llu write_ms=%llu conn=%lld tls=%lld ttfb=%lld ip=%s http=%ld install_ms=%llu read_ms=%llu am_ms=%llu parts=%d\n",
                  (unsigned long long)written, (unsigned long long)ok_t.wall_ms,
                  (unsigned long long)kbps_of(written, ok_t.wall_ms),
                  (unsigned long long)ok_t.write_ms, ok_t.conn_ms, ok_t.tls_ms, ok_t.ttfb_ms,
                  ok_t.ip[0] ? ok_t.ip : "-", last_code,
-                 (unsigned long long)install_ms, (unsigned long long)read_ms, (unsigned long long)am_ms);
+                 (unsigned long long)install_ms, (unsigned long long)read_ms, (unsigned long long)am_ms,
+                 ok_t.parts);
         updater_host_log(b);
     }
 

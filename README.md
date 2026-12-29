@@ -89,6 +89,16 @@ runtime by the `key=value` config file at `cfg_path`, so a shipped title can be
 retargeted without a rebuild. Unknown keys are ignored, so a newer config never
 breaks an older build. Checking is **opt-in**: `checked=0` by default.
 
+`connections=1..4` (default **2**) sets how many parallel HTTP range
+connections download the CIA at once, each writing its own byte range into the
+temp file through one SD writer thread. `1` keeps the legacy single-stream
+path; unknown sizes and artifacts under 1 MiB always use the single stream.
+A server that ignores `Range` is detected before any body byte lands and the
+download falls back to the single stream on that route. The default is 2 for
+Old 3DS main-heap headroom (buffer pool = (parts+1) x 256 KiB plus one TLS
+session per extra connection); 4 is the tested ceiling and what the host test
+uses.
+
 ## Behaviour worth knowing
 
 **Failover, not merge.** The primary source wins when it answers, and the
