@@ -95,9 +95,20 @@ temp file through one SD writer thread. `1` keeps the legacy single-stream
 path; unknown sizes and artifacts under 1 MiB always use the single stream.
 A server that ignores `Range` is detected before any body byte lands and the
 download falls back to the single stream on that route. The default is 2 for
-Old 3DS main-heap headroom (buffer pool = (parts+1) x 256 KiB plus one TLS
-session per extra connection); 4 is the tested ceiling and what the host test
+Old 3DS main-heap headroom; 4 is the tested ceiling and what the host test
 uses.
+
+The writer pool is **(connections+1) buffers of ADAPTIVE size**: the library
+tries 256 KiB first and steps down {256K, 128K, 64K, 32K, 16K} until the heap
+gives the whole pool, keeping the requested connection count; only when even
+the smallest pool fails does it shed a connection, and only when nothing at
+all can be allocated does the download fall back to the single stream. (The
+Old 3DS appliance cannot give 3 x 256 KiB with the 4 MiB soc buffer up — a
+fixed 256 KiB pool degraded every connection there; measured 2026-12-29.)
+Each connection's curl receive buffer is capped at min(32 KiB, buffer size)
+on top of that, plus one TLS session per extra connection. The chosen shape is
+logged once per download (`updater: multi buffers N x K KiB (parts=P)`) and
+carried on the route/stats lines as `buf=K`.
 
 ## Behaviour worth knowing
 

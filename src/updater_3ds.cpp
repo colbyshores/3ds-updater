@@ -102,7 +102,8 @@ void cfg_set_defaults(UpdaterCfg *c)
 {
     c->checked = 0;
     c->timeout_sec = DEFAULT_TIMEOUT_SEC;
-    c->connections = 2;            /* Old 3DS memory safety: 2 parts by default (see README) */
+    c->connections = 2;            /* Old 3DS memory safety: 2 parts by default; the pool buffer
+                                    * size adapts to what the heap can give (see README) */
     snprintf(c->archive_meta, sizeof(c->archive_meta), "%s", g_host.archive_meta_url);
     snprintf(c->archive_dl,   sizeof(c->archive_dl),   "%s", g_host.archive_dl_url);
     snprintf(c->github,       sizeof(c->github),       "%s", g_host.github_url);
@@ -167,6 +168,8 @@ void cfg_save(const UpdaterCfg *c)
     fprintf(f, "checked=%d\n", c->checked);
     fprintf(f, "timeout_sec=%d\n", c->timeout_sec);
     fprintf(f, "# connections=1..4 parallel HTTP range downloads of the CIA (default 2; 1 = single stream).\n");
+    fprintf(f, "# The writer pool is (connections+1) buffers; their size adapts 256K->16K to the heap,\n");
+    fprintf(f, "# so a low-memory Old 3DS keeps the connections and shrinks the buffers.\n");
     fprintf(f, "connections=%d\n", c->connections);
     fprintf(f, "# remote endpoints (override to reuse this updater for another title).\n");
     fprintf(f, "archive_url=%s\n", c->archive_meta);
@@ -275,6 +278,7 @@ struct RouteTiming {
     u64 close_ms = 0;     /* fclose: flushes stdio's own buffer to the SD; multi: the writer's close */
     u64 write_ms = 0;     /* fwrite time inside the sink: the SD write share; multi: the writer's */
     int parts = 0;        /* multi: the number of range connections (0 = single stream) */
+    int buf_kb = 0;       /* multi: the pool buffer size actually allocated, KiB (0 = single stream) */
     u64 w_wait_ms = 0;    /* multi: writer time waiting for a filled buffer */
     int w_calls = 0;      /* multi: writer FSFILE_Write calls */
     long long dns_ms = -1, conn_ms = -1, tls_ms = -1, ttfb_ms = -1, total_ms = -1;
@@ -370,18 +374,25 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  *    FSFILE_Write. Receive and write overlap; the file is still written exactly
  *    once and the installed title is still untouched until the whole file is
  *    down (11.6's atomicity is kept).
- *  - Handoff is a small pool of DL_BUF_SIZE buffers under a LightLock; both
+ *  - Handoff is a small pool of adaptive-size buffers under a LightLock; both
  *    sides wait with short svcSleepThread polls that re-check cancel / thread
  *    exit / write_error (no busy-spin; a 2 ms poll is noise against a 256 KiB
  *    SD write).
  *
- * MEMORY (Old 3DS, the game keeps ~10 MiB of main heap):
+ * MEMORY (Old 3DS, the game keeps ~10 MiB of main heap; measured 2026-12-29):
  *   soc buffer 4 MiB + worker 128 KiB (both existing) + writer 64 KiB
- *   + buffer pool (parts+1) x 256 KiB  (2 parts: 768 KiB, 4 parts: 1.25 MiB)
+ *   + buffer pool (parts+1) x buf_size, buf_size ADAPTIVE over
+ *     {256K,128K,64K,32K,16K} (2 parts: 768 KiB down to 48 KiB)
+ *   + per-easy curl receive buffer min(32 KiB, buf_size) on each connection
  *   + one extra TLS session per added connection (mbedtls state, roughly
  *     150-250 KiB each, honest estimate not measured). Default connections=2;
- *   4 is the tested ceiling (cfg clamps). If the pool cannot be allocated the
- *   download degrades to the single-stream path, it never fails from that.
+ *   4 is the tested ceiling (cfg clamps). The fixed 256 KiB pool was a real
+ *   hardware bug: on the Old 3DS appliance (bench c2, 2026-12-29) the heap
+ *   could not give 3 x 256 KiB with the soc buffer already up, so EVERY
+ *   connections=2 download silently degraded to a single stream. The ladder
+ *   keeps the requested part count and shrinks the buffers first; only when
+ *   even the smallest pool cannot be allocated does the download degrade to
+ *   the single-stream path, and it never fails from that.
  *
  * RANGE SAFETY: a part's header callback aborts the transfer unless the FINAL
  * response (after any redirects) is 206 with a Content-Range total matching
@@ -390,11 +401,30 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  * to the legacy single-stream path on that same route.
  */
 
-constexpr size_t DL_BUF_SIZE  = 256 * 1024;      /* one pool buffer */
+/* Pool buffer size ladder, tried largest to smallest (see MEMORY above: the Old 3DS heap
+ * cannot always give 3 x 256 KiB, and a fixed 256 KiB pool degraded every connection on the
+ * appliance). download_multi tries the REQUESTED part count at every size before shedding a
+ * part, so the part count survives and the buffers shrink first. The 16 KiB floor is deliberate:
+ * the writer does one FSFILE_Write per buffer, and below 16 KiB the per-write and 2 ms-poll
+ * overhead starts to eat the SD-overlap win multi exists for. */
+constexpr size_t DL_BUF_SIZES[] = { 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024, 16 * 1024 };
+constexpr int    DL_BUF_SIZES_N = (int)(sizeof DL_BUF_SIZES / sizeof DL_BUF_SIZES[0]);
+constexpr size_t DL_BUF_MAX     = DL_BUF_SIZES[0];   /* tried first: New 3DS / roomy heap keeps 256 KiB */
 #ifdef TUROK_UPDATER_HOSTTEST
-/* host-test hook: the test's --wrap=malloc injector needs the pool buffer size to fail ONLY
- * pool allocations (curl's own buffers are 64 KiB and must keep working). */
-extern "C" int updater_ht_dl_buf_size(void) { return (int)DL_BUF_SIZE; }
+/* host-test hooks: the test's --wrap=malloc injector needs the ladder to fail ONLY pool
+ * allocations (curl's own buffers are 64 KiB+1 single-stream and <=32 KiB multi, and must keep
+ * working), and the adaptive tests read back what the pool actually chose. */
+extern "C" int updater_ht_dl_buf_size(void) { return (int)DL_BUF_MAX; }
+extern "C" int updater_ht_buf_size_count(void) { return DL_BUF_SIZES_N; }
+extern "C" int updater_ht_buf_size_at(int i) { return (i >= 0 && i < DL_BUF_SIZES_N) ? (int)DL_BUF_SIZES[i] : -1; }
+extern "C" int updater_ht_is_buf_size(int sz)
+{
+    for (int i = 0; i < DL_BUF_SIZES_N; i++) if ((int)DL_BUF_SIZES[i] == sz) return 1;
+    return 0;
+}
+static volatile int g_ht_chosen_buf_kb = 0, g_ht_chosen_parts = 0;
+extern "C" int updater_ht_chosen_buf_kb(void) { return g_ht_chosen_buf_kb; }
+extern "C" int updater_ht_chosen_parts(void) { return g_ht_chosen_parts; }
 #endif
 constexpr int    DL_MAX_PARTS = 4;               /* cfg clamps connections to this */
 constexpr int    DL_MIN_MULTI = 1024 * 1024;     /* never split smaller than 1 MiB */
@@ -413,6 +443,7 @@ struct DlBuf {
 struct WriterCtx {
     DlBuf     bufs[DL_MAX_PARTS + 1];
     int       nbufs = 0;
+    size_t    buf_size = 0;              /* the size every allocated buffer actually has (ladder) */
     LightLock lock = 0;
     u64       total_size = 0;
     volatile bool ready = false;         /* handle opened + pre-sized (or write_error) */
@@ -584,13 +615,14 @@ size_t part_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
     if (!p->content_range_ok || p->got + want > p->len) return 0;
     while (want > 0) {
         if (!p->buf && !dl_acquire(p->w, p)) return 0;
-        size_t room = DL_BUF_SIZE - p->buf_used;
+        const size_t bsz = p->w->buf_size;   /* adaptive: whatever the pool actually allocated */
+        size_t room = bsz - p->buf_used;
         size_t take = want < room ? want : room;
         memcpy(p->buf + p->buf_used, ptr, take);
         p->buf_used += take;
         p->got += take;
         want -= take;
-        if (p->buf_used == DL_BUF_SIZE) dl_enqueue(p->w, p, (u32)DL_BUF_SIZE);
+        if (p->buf_used == bsz) dl_enqueue(p->w, p, (u32)bsz);
     }
     return size * nmemb;
 }
@@ -1221,6 +1253,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
     *out_rc = CURLE_OK; *out_http = 0;
     int nparts = cfg_.connections;
     if (nparts > DL_MAX_PARTS) nparts = DL_MAX_PARTS;
+    int pool_buf_kb = 0;   /* the ladder's choice, kept after free_pool() zeroes w.buf_size */
 
     /* One download runs at a time (the worker is serial), so one static ctx. Every field is reset
      * explicitly — WriterCtx holds a LightLock and default member initializers, so no memset.
@@ -1232,6 +1265,10 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
         w.bufs[i].data = nullptr; w.bufs[i].state = 0; w.bufs[i].offset = 0; w.bufs[i].len = 0;
     }
     w.nbufs = 0;
+    w.buf_size = 0;
+#ifdef TUROK_UPDATER_HOSTTEST
+    g_ht_chosen_buf_kb = 0; g_ht_chosen_parts = 0;   /* a failed attempt must not report the last one */
+#endif
     w.total_size = 0;
     flag_set(&w.ready, false); flag_set(&w.write_error, false);
     flag_set(&w.exit_writer, false); flag_set(&w.close_error, false);
@@ -1244,31 +1281,54 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
     auto free_pool = [&]() {
         for (int i = 0; i < w.nbufs; i++) { free(w.bufs[i].data); w.bufs[i].data = nullptr; w.bufs[i].state = 0; }
         w.nbufs = 0;
+        w.buf_size = 0;   /* the next attempt re-derives both: a stale size with nbufs==0 would
+                           * let part_write_cb compute room = stale - 0 and overrun a smaller pool */
     };
 
-    /* Buffer pool: parts+1 slots. On allocation failure, shed parts before
-     * giving up on multi entirely — a slow download beats a failed one. */
+    /* Buffer pool: parts+1 slots, ADAPTIVE size and count (Old 3DS hardware bench 2026-12-29:
+     * the fixed 3 x 256 KiB pool failed on the appliance heap and every connections=2 download
+     * silently fell back to a single stream). Preference order: the requested part count first —
+     * that is what the config asked for — at the largest buffer the heap can actually give; only
+     * when even the smallest buffer cannot be allocated x (parts+1) is a part shed. On allocation
+     * failure the partial buffers of that attempt are freed before the next size is tried, so a
+     * failed ladder step can never leak or double free. */
     bool pool_ok = false;
-    int alloc_count = 0;
-    while (nparts >= 2) {
-        w.nbufs = nparts + 1;
-        pool_ok = true;
-        alloc_count = 0;
-        for (int i = 0; i < w.nbufs; i++) {
-            w.bufs[i].data = (char *)malloc(DL_BUF_SIZE);
-            w.bufs[i].state = 0;
-            if (!w.bufs[i].data) { pool_ok = false; break; }
-            alloc_count = i + 1;
+    for (int try_parts = nparts; try_parts >= 2 && !pool_ok; try_parts--) {
+        for (int si = 0; si < DL_BUF_SIZES_N && !pool_ok; si++) {
+            const size_t bs = DL_BUF_SIZES[si];
+            w.nbufs = try_parts + 1;
+            int got = 0;
+            for (; got < w.nbufs; got++) {
+                w.bufs[got].data = (char *)malloc(bs);
+                w.bufs[got].state = 0;
+                if (!w.bufs[got].data) break;
+            }
+            if (got == w.nbufs) {
+                pool_ok = true;
+                w.buf_size = bs;
+                pool_buf_kb = (int)(bs / 1024);
+                nparts = try_parts;
+                break;
+            }
+            for (int j = 0; j < got; j++) { free(w.bufs[j].data); w.bufs[j].data = nullptr; w.bufs[j].state = 0; }
+            w.nbufs = 0;
         }
-        if (pool_ok) break;
-        for (int i = 0; i < alloc_count; i++) { free(w.bufs[i].data); w.bufs[i].data = nullptr; w.bufs[i].state = 0; }
-        w.nbufs = 0;
-        nparts--;
     }
     if (!pool_ok) {
         updater_host_log("updater: multi buffers unavailable, single stream\n");
         return MULTI_NA;
     }
+    {   /* One line per multi download: what the heap actually gave. This is the visible proof
+         * the ladder worked (Old 3DS shows 64 KiB where New 3DS keeps 256 KiB), and the runner
+         * and host tests parse it. */
+        char mb[96];
+        snprintf(mb, sizeof mb, "updater: multi buffers %d x %u KiB (parts=%d)\n",
+                 w.nbufs, (unsigned)(w.buf_size / 1024), nparts);
+        updater_host_log(mb);
+    }
+#ifdef TUROK_UPDATER_HOSTTEST
+    g_ht_chosen_buf_kb = (int)(w.buf_size / 1024); g_ht_chosen_parts = nparts;
+#endif
     w.total_size = size;
     w.cancel = &cancel_requested;
     LightLock_Init(&w.lock);
@@ -1341,7 +1401,13 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
         curl_easy_setopt(q.easy, CURLOPT_HTTPHEADER, q.headers);
         curl_easy_setopt(q.easy, CURLOPT_RANGE, range);
         curl_easy_setopt(q.easy, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
-        curl_easy_setopt(q.easy, CURLOPT_BUFFERSIZE, 64L * 1024L);
+        /* Per-easy receive buffer: curl reads the socket into this before handing chunks to
+         * part_write_cb, so in multi every connection holds one on the main heap ON TOP of the
+         * pool. Cap it at 32 KiB (and at the pool buffer below that) to keep the multi footprint
+         * down on the Old 3DS; the single-stream path keeps its 64 KiB unchanged, and the socket
+         * keeps its own 48 KiB SO_RCVBUF (updater_sockopt). */
+        curl_easy_setopt(q.easy, CURLOPT_BUFFERSIZE,
+                         (long)(w.buf_size < 32 * 1024 ? w.buf_size : 32 * 1024));
         curl_easy_setopt(q.easy, CURLOPT_WRITEFUNCTION, part_write_cb);
         curl_easy_setopt(q.easy, CURLOPT_WRITEDATA, &q);
         curl_easy_setopt(q.easy, CURLOPT_HEADERFUNCTION, part_header_cb);
@@ -1479,6 +1545,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
 
     /* Aggregated timing for the route line: worst phase across parts, first ip. */
     t.parts = init_ok ? nparts : 0;
+    t.buf_kb = init_ok ? pool_buf_kb : 0;
     t.open_ms = w.prealloc_ms;
     t.close_ms = w.close_ms;
     t.write_ms = w.write_ms;
@@ -1559,13 +1626,13 @@ void Updater::do_install()
                 last_rc = CURLE_OK; last_code = 206;
                 char logbuf[320];
                 snprintf(logbuf, sizeof logbuf,
-                         "updater: route %d rc=0 http=206 bytes=%llu ms=%llu kbps=%llu wms=%llu open=%llu close=%llu dns=%lld conn=%lld tls=%lld ttfb=%lld ip=%s parts=%d wq=%llu wcalls=%d\n",
+                         "updater: route %d rc=0 http=206 bytes=%llu ms=%llu kbps=%llu wms=%llu open=%llu close=%llu dns=%lld conn=%lld tls=%lld ttfb=%lld ip=%s parts=%d wq=%llu wcalls=%d buf=%d\n",
                          attempt, (unsigned long long)written, (unsigned long long)mt.wall_ms,
                          (unsigned long long)kbps_of(written, mt.wall_ms),
                          (unsigned long long)mt.write_ms, (unsigned long long)mt.open_ms,
                          (unsigned long long)mt.close_ms,
                          mt.dns_ms, mt.conn_ms, mt.tls_ms, mt.ttfb_ms, mt.ip[0] ? mt.ip : "-",
-                         mt.parts, (unsigned long long)mt.w_wait_ms, mt.w_calls);
+                         mt.parts, (unsigned long long)mt.w_wait_ms, mt.w_calls, mt.buf_kb);
                 updater_host_log(logbuf);
                 break;
             }
@@ -1847,13 +1914,13 @@ void Updater::do_install()
     {
         char b[320];
         snprintf(b, sizeof(b),
-                 "updater: stats bytes=%llu ms=%llu kbps=%llu write_ms=%llu conn=%lld tls=%lld ttfb=%lld ip=%s http=%ld install_ms=%llu read_ms=%llu am_ms=%llu parts=%d\n",
+                 "updater: stats bytes=%llu ms=%llu kbps=%llu write_ms=%llu conn=%lld tls=%lld ttfb=%lld ip=%s http=%ld install_ms=%llu read_ms=%llu am_ms=%llu parts=%d buf=%d\n",
                  (unsigned long long)written, (unsigned long long)ok_t.wall_ms,
                  (unsigned long long)kbps_of(written, ok_t.wall_ms),
                  (unsigned long long)ok_t.write_ms, ok_t.conn_ms, ok_t.tls_ms, ok_t.ttfb_ms,
                  ok_t.ip[0] ? ok_t.ip : "-", last_code,
                  (unsigned long long)install_ms, (unsigned long long)read_ms, (unsigned long long)am_ms,
-                 ok_t.parts);
+                 ok_t.parts, ok_t.buf_kb);
         updater_host_log(b);
     }
 
