@@ -98,17 +98,25 @@ download falls back to the single stream on that route. The default is 2 for
 Old 3DS main-heap headroom; 4 is the tested ceiling and what the host test
 uses.
 
-The writer pool is **(connections+1) buffers of ADAPTIVE size**: the library
-tries 256 KiB first and steps down {256K, 128K, 64K, 32K, 16K} until the heap
-gives the whole pool, keeping the requested connection count; only when even
-the smallest pool fails does it shed a connection, and only when nothing at
-all can be allocated does the download fall back to the single stream. (The
-Old 3DS appliance cannot give 3 x 256 KiB with the 4 MiB soc buffer up — a
-fixed 256 KiB pool degraded every connection there; measured 2026-12-29.)
-Each connection's curl receive buffer is capped at min(32 KiB, buffer size)
-on top of that, plus one TLS session per extra connection. The chosen shape is
-logged once per download (`updater: multi buffers N x K KiB (parts=P)`) and
-carried on the route/stats lines as `buf=K`.
+The writer pool is **one buffer per connection (connections buffers) of
+HEAP-AWARE ADAPTIVE size**: the library estimates the free main heap with
+`mallinfo().fordblks` before allocating, then tries 256 KiB first and steps
+down {256K, 128K, 64K, 32K, 16K}, keeping the requested connection count. A
+shape is only tried when the pool AND every connection's curl receive buffer
+fit while leaving a TLS reserve on the heap: 96 KiB base (curl handles +
+fragmentation slack) plus 128 KiB per connection (one mbedTLS session). This
+reserve is not optional — on the Old 3DS appliance (bench c2/c4, 2026-12-29)
+a pool that allocated 3 x 128 KiB at parts=2 left the heap unable to start
+any TLS session (`ssl_init failed`, CA-cert read `Memory allocation failed`),
+and the whole multi attempt failed after paying connect twice. Only when no
+buffer size fits or allocates at a part count does it shed a connection, and
+only when nothing fits at all does the download fall back to the single
+stream. Each connection's curl receive buffer is capped at
+min(8 KiB, buffer size) and counted in the same budget. On the appliance's
+typical ~450-600 KiB free heap this picks 2 parts at 32-64 KiB; a roomy New
+3DS heap keeps 4 x 256 KiB. The chosen shape is logged once per download
+(`updater: multi buffers P x K KiB (parts=P) heap_free=<bytes>
+reserve=<bytes>`) and carried on the route/stats lines as `buf=K`.
 
 ## Behaviour worth knowing
 

@@ -168,8 +168,9 @@ void cfg_save(const UpdaterCfg *c)
     fprintf(f, "checked=%d\n", c->checked);
     fprintf(f, "timeout_sec=%d\n", c->timeout_sec);
     fprintf(f, "# connections=1..4 parallel HTTP range downloads of the CIA (default 2; 1 = single stream).\n");
-    fprintf(f, "# The writer pool is (connections+1) buffers; their size adapts 256K->16K to the heap,\n");
-    fprintf(f, "# so a low-memory Old 3DS keeps the connections and shrinks the buffers.\n");
+    fprintf(f, "# The writer pool is one buffer per connection; its size adapts 256K->16K to the\n");
+    fprintf(f, "# free heap, always leaving room for one TLS session per connection, and sheds\n");
+    fprintf(f, "# connections only when the heap cannot give that at all.\n");
     fprintf(f, "connections=%d\n", c->connections);
     fprintf(f, "# remote endpoints (override to reuse this updater for another title).\n");
     fprintf(f, "archive_url=%s\n", c->archive_meta);
@@ -381,18 +382,28 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  *
  * MEMORY (Old 3DS, the game keeps ~10 MiB of main heap; measured 2026-12-29):
  *   soc buffer 4 MiB + worker 128 KiB (both existing) + writer 64 KiB
- *   + buffer pool (parts+1) x buf_size, buf_size ADAPTIVE over
- *     {256K,128K,64K,32K,16K} (2 parts: 768 KiB down to 48 KiB)
- *   + per-easy curl receive buffer min(32 KiB, buf_size) on each connection
+ *   + buffer pool (parts) x buf_size, buf_size ADAPTIVE over
+ *     {256K,128K,64K,32K,16K}, sized against the FREE HEAP (mallinfo) so the
+ *     pool AND one TLS session per connection still fit after it: the pool may
+ *     never spend the last DL_RESERVE_BASE + DL_RESERVE_PER_PART per part
+ *     (curl handles + mbedTLS session memory, see the constants below)
+ *   + per-easy curl receive buffer min(8 KiB, buf_size) on each connection,
+ *     counted in that same budget
  *   + one extra TLS session per added connection (mbedtls state, roughly
  *     150-250 KiB each, honest estimate not measured). Default connections=2;
- *   4 is the tested ceiling (cfg clamps). The fixed 256 KiB pool was a real
- *   hardware bug: on the Old 3DS appliance (bench c2, 2026-12-29) the heap
- *   could not give 3 x 256 KiB with the soc buffer already up, so EVERY
- *   connections=2 download silently degraded to a single stream. The ladder
- *   keeps the requested part count and shrinks the buffers first; only when
- *   even the smallest pool cannot be allocated does the download degrade to
- *   the single-stream path, and it never fails from that.
+ *   4 is the tested ceiling (cfg clamps). Two real hardware bugs, both from
+ *   the Old 3DS appliance bench (2026-12-29): the fixed 256 KiB pool could not
+ *   be allocated at all (bench c2), so EVERY connections=2 download silently
+ *   degraded to a single stream; and the malloc-only adaptive pool DID
+ *   allocate (3 x 128 KiB at parts=2 on c2, 5 x 64 KiB at parts=4 on c4) and
+ *   then every TLS session OOMed - rc=35 "mbedTLS: ssl_init failed", rc=27
+ *   "Failed sending HTTP request", rc=77 CA-cert read "PK - Memory allocation
+ *   failed". A pool that allocates but starves TLS is worse than a smaller
+ *   pool: the multi attempt always fails and the route pays TLS twice. The
+ *   ladder therefore budgets the heap BEFORE allocating and sheds parts
+ *   before it would touch the TLS reserve; only when no part count fits the
+ *   heap at all does the download degrade to the single-stream path, and it
+ *   never fails from that.
  *
  * RANGE SAFETY: a part's header callback aborts the transfer unless the FINAL
  * response (after any redirects) is 206 with a Content-Range total matching
@@ -403,16 +414,75 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
 
 /* Pool buffer size ladder, tried largest to smallest (see MEMORY above: the Old 3DS heap
  * cannot always give 3 x 256 KiB, and a fixed 256 KiB pool degraded every connection on the
- * appliance). download_multi tries the REQUESTED part count at every size before shedding a
- * part, so the part count survives and the buffers shrink first. The 16 KiB floor is deliberate:
- * the writer does one FSFILE_Write per buffer, and below 16 KiB the per-write and 2 ms-poll
- * overhead starts to eat the SD-overlap win multi exists for. */
+ * appliance). download_multi tries the REQUESTED part count at every size that fits the heap
+ * budget below before shedding a part, so the part count survives and the buffers shrink
+ * first. The 16 KiB floor is deliberate: the writer does one FSFILE_Write per buffer, and
+ * below 16 KiB the per-write and 2 ms-poll overhead starts to eat the SD-overlap win multi
+ * exists for. */
 constexpr size_t DL_BUF_SIZES[] = { 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024, 16 * 1024 };
 constexpr int    DL_BUF_SIZES_N = (int)(sizeof DL_BUF_SIZES / sizeof DL_BUF_SIZES[0]);
 constexpr size_t DL_BUF_MAX     = DL_BUF_SIZES[0];   /* tried first: New 3DS / roomy heap keeps 256 KiB */
+
+/* Heap the pool must NEVER take (Old 3DS appliance bench c2/c4, 2026-12-29: the adaptive
+ * pool allocated 3 x 128 KiB at parts=2 / 5 x 64 KiB at parts=4 - malloc SUCCEEDED - and
+ * then every TLS session failed: rc=27 "Failed sending HTTP request", rc=35 "mbedTLS:
+ * ssl_init failed", rc=77 "PK - Memory allocation failed" reading the CA cert). Checking
+ * that malloc succeeds is not enough; the pool has to leave the heap able to run one mbedTLS
+ * session per connection. The budget:
+ *
+ *   DL_RESERVE_BASE     96 KiB - curl easy/multi handles and connection state, plus the
+ *                        slack newlib needs between allocations (mallinfo reports TOTAL free
+ *                        space, not the largest contiguous block - fragmentation headroom).
+ *   DL_RESERVE_PER_PART 128 KiB per connection - one mbedTLS TLS session: the handshake
+ *                        X.509 + record-layer state is estimated 150-250 KiB each (MEMORY
+ *                        above); 128 KiB is the conservative floor of that range, and the
+ *                        connection's curl receive buffer is budgeted separately (below),
+ *                        so this covers the session itself.
+ *
+ * A shape (P parts, buffer size B) is only tried when
+ *     P*B + P*min(DL_CURL_BUF_MAX, B)  <=  heap_free - (DL_RESERVE_BASE + P*DL_RESERVE_PER_PART)
+ * i.e. the pool AND every connection's curl receive buffer fit while each connection still
+ * keeps its TLS reserve. On the appliance's typical ~450-600 KiB free heap that admits
+ * 2 parts at 32-64 KiB - never the 128 KiB that OOMed the TLS sessions on c2. */
+constexpr size_t DL_RESERVE_BASE     =  96 * 1024;
+constexpr size_t DL_RESERVE_PER_PART = 128 * 1024;
+constexpr size_t DL_CURL_BUF_MAX     =   8 * 1024;   /* per-easy CURLOPT_BUFFERSIZE cap in multi */
+
+#ifdef TUROK_UPDATER_HOSTTEST
+/* Host tests drive the heap estimate from a fixed value (S33) so the ladder is deterministic;
+ * 0 falls through to the REAL estimate, which S33d exercises. The suite default is
+ * deliberately generous: the pre-existing scenarios prove the malloc-failure ladder and the
+ * full-size New 3DS shape, not the low-heap budget. */
+static volatile long long g_ht_heap_free = 8LL * 1024 * 1024;
+extern "C" void updater_ht_set_free_heap(long long bytes) { g_ht_heap_free = bytes; }
+#endif
+
+/* Free main heap BEFORE the pool is allocated. mallinfo().fordblks is the total free space
+ * in the allocator's arenas: devkitARM's newlib malloc (the 3DS app heap) and glibc on the
+ * host both provide it from <malloc.h>. It UNDERSTATES the true 3DS headroom (app-heap space
+ * not yet sbrk'd is not counted) and says nothing about contiguity - both err toward a
+ * smaller pool, the safe direction here. glibc marks the function deprecated (mallinfo2
+ * exists); devkitARM's newlib does not, and the struct is the same, so the call stands with
+ * the warning silenced on glibc hosts. */
+static long long dl_heap_free(void)
+{
+#ifdef TUROK_UPDATER_HOSTTEST
+    if (g_ht_heap_free > 0) return g_ht_heap_free;
+#endif
+#if defined(__GLIBC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    struct mallinfo mi = mallinfo();
+#if defined(__GLIBC__)
+#pragma GCC diagnostic pop
+#endif
+    return (long long)mi.fordblks;
+}
+
 #ifdef TUROK_UPDATER_HOSTTEST
 /* host-test hooks: the test's --wrap=malloc injector needs the ladder to fail ONLY pool
- * allocations (curl's own buffers are 64 KiB+1 single-stream and <=32 KiB multi, and must keep
+ * allocations (curl's own buffers are 64 KiB+1 single-stream and 8 KiB+1 multi, and must keep
  * working), and the adaptive tests read back what the pool actually chose. */
 extern "C" int updater_ht_dl_buf_size(void) { return (int)DL_BUF_MAX; }
 extern "C" int updater_ht_buf_size_count(void) { return DL_BUF_SIZES_N; }
@@ -441,7 +511,7 @@ struct DlBuf {
 };
 
 struct WriterCtx {
-    DlBuf     bufs[DL_MAX_PARTS + 1];
+    DlBuf     bufs[DL_MAX_PARTS];      /* one buffer per part - see the pool budget below */
     int       nbufs = 0;
     size_t    buf_size = 0;              /* the size every allocated buffer actually has (ladder) */
     LightLock lock = 0;
@@ -1261,7 +1331,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
      * freed pointers must never survive here, or a later malloc-failure cleanup frees them twice. */
     static WriterCtx wctx;
     WriterCtx &w = wctx;
-    for (int i = 0; i <= DL_MAX_PARTS; i++) {
+    for (int i = 0; i < DL_MAX_PARTS; i++) {
         w.bufs[i].data = nullptr; w.bufs[i].state = 0; w.bufs[i].offset = 0; w.bufs[i].len = 0;
     }
     w.nbufs = 0;
@@ -1285,18 +1355,32 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
                            * let part_write_cb compute room = stale - 0 and overrun a smaller pool */
     };
 
-    /* Buffer pool: parts+1 slots, ADAPTIVE size and count (Old 3DS hardware bench 2026-12-29:
-     * the fixed 3 x 256 KiB pool failed on the appliance heap and every connections=2 download
-     * silently fell back to a single stream). Preference order: the requested part count first —
-     * that is what the config asked for — at the largest buffer the heap can actually give; only
-     * when even the smallest buffer cannot be allocated x (parts+1) is a part shed. On allocation
-     * failure the partial buffers of that attempt are freed before the next size is tried, so a
-     * failed ladder step can never leak or double free. */
+    /* Buffer pool: ONE buffer per part (nbufs == parts), ADAPTIVE size and count, chosen
+     * against the free heap BEFORE allocating (Old 3DS hardware bench 2026-12-29: the
+     * malloc-only ladder gave 3 x 128 KiB at parts=2 and 5 x 64 KiB at parts=4, the heap had
+     * nothing left for the TLS sessions, and every connection failed - see DL_RESERVE_*
+     * above). Preference order: the requested part count first — that is what the config
+     * asked for — at the largest buffer that (a) fits the heap budget with the TLS reserve
+     * and (b) actually allocates; only when no buffer size fits or allocates at this part
+     * count is a part shed. With one buffer per part a part never holds two buffers, so
+     * backpressure is bounded and deadlock-free with one writer: the writer only ever waits
+     * on queued (state 1) buffers, which no part can reclaim, and a part waiting in
+     * dl_acquire holds at most its own partial buffer, which the receiving keeps filling
+     * until it enqueues. On allocation failure the partial buffers of that step are freed
+     * before the next size is tried, so a failed ladder step can never leak or double free. */
     bool pool_ok = false;
+    const long long heap_free = dl_heap_free();
+    long long reserve_bytes = 0;   /* the chosen shape's reserve, for the log line */
     for (int try_parts = nparts; try_parts >= 2 && !pool_ok; try_parts--) {
+        const long long reserve = (long long)DL_RESERVE_BASE + (long long)try_parts * (long long)DL_RESERVE_PER_PART;
+        if (heap_free <= reserve) continue;   /* no buffer size fits at this part count */
+        const long long budget = heap_free - reserve;
         for (int si = 0; si < DL_BUF_SIZES_N && !pool_ok; si++) {
             const size_t bs = DL_BUF_SIZES[si];
-            w.nbufs = try_parts + 1;
+            const size_t curl_buf = bs < DL_CURL_BUF_MAX ? bs : DL_CURL_BUF_MAX;
+            /* the pool plus every connection's curl receive buffer must fit the budget */
+            if ((long long)try_parts * ((long long)bs + (long long)curl_buf) > budget) continue;
+            w.nbufs = try_parts;
             int got = 0;
             for (; got < w.nbufs; got++) {
                 w.bufs[got].data = (char *)malloc(bs);
@@ -1308,6 +1392,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
                 w.buf_size = bs;
                 pool_buf_kb = (int)(bs / 1024);
                 nparts = try_parts;
+                reserve_bytes = reserve;
                 break;
             }
             for (int j = 0; j < got; j++) { free(w.bufs[j].data); w.bufs[j].data = nullptr; w.bufs[j].state = 0; }
@@ -1318,12 +1403,14 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
         updater_host_log("updater: multi buffers unavailable, single stream\n");
         return MULTI_NA;
     }
-    {   /* One line per multi download: what the heap actually gave. This is the visible proof
-         * the ladder worked (Old 3DS shows 64 KiB where New 3DS keeps 256 KiB), and the runner
-         * and host tests parse it. */
-        char mb[96];
-        snprintf(mb, sizeof mb, "updater: multi buffers %d x %u KiB (parts=%d)\n",
-                 w.nbufs, (unsigned)(w.buf_size / 1024), nparts);
+    {   /* One line per multi download: what the heap actually gave and what the pool was
+         * told to leave alone. This is the visible proof the budget worked (Old 3DS shows
+         * 2 x 32-64 KiB with a ~500 KiB heap where New 3DS keeps 4 x 256 KiB), and the
+         * runner and host tests parse it. */
+        char mb[160];
+        snprintf(mb, sizeof mb,
+                 "updater: multi buffers %d x %u KiB (parts=%d) heap_free=%lld reserve=%lld\n",
+                 w.nbufs, (unsigned)(w.buf_size / 1024), nparts, heap_free, reserve_bytes);
         updater_host_log(mb);
     }
 #ifdef TUROK_UPDATER_HOSTTEST
@@ -1403,11 +1490,13 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
         curl_easy_setopt(q.easy, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
         /* Per-easy receive buffer: curl reads the socket into this before handing chunks to
          * part_write_cb, so in multi every connection holds one on the main heap ON TOP of the
-         * pool. Cap it at 32 KiB (and at the pool buffer below that) to keep the multi footprint
-         * down on the Old 3DS; the single-stream path keeps its 64 KiB unchanged, and the socket
-         * keeps its own 48 KiB SO_RCVBUF (updater_sockopt). */
+         * pool — the heap budget above counts exactly min(DL_CURL_BUF_MAX, buf_size) per part,
+         * so this setopt must stay equal to that value or the budget lies. 8 KiB is small on
+         * purpose: the socket keeps its own 48 KiB SO_RCVBUF (updater_sockopt), so this is
+         * only curl's copy-out buffer, and every KiB here is a KiB taken from the TLS reserve.
+         * The single-stream path keeps its 64 KiB unchanged. */
         curl_easy_setopt(q.easy, CURLOPT_BUFFERSIZE,
-                         (long)(w.buf_size < 32 * 1024 ? w.buf_size : 32 * 1024));
+                         (long)(w.buf_size < DL_CURL_BUF_MAX ? w.buf_size : DL_CURL_BUF_MAX));
         curl_easy_setopt(q.easy, CURLOPT_WRITEFUNCTION, part_write_cb);
         curl_easy_setopt(q.easy, CURLOPT_WRITEDATA, &q);
         curl_easy_setopt(q.easy, CURLOPT_HEADERFUNCTION, part_header_cb);
