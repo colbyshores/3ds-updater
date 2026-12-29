@@ -5,11 +5,15 @@
  * every call site in the game is compiled out, so the game is byte-identical to
  * a tree with no updater.
  *
- * What it does (all on one worker thread, never on the frame loop — AGENTS.md
- * P5): on a check it queries archive.org first and GitHub only as a fallback,
- * decides whether a newer build exists, and publishes the result. On the
- * player's yes it downloads the CIA to the SD card, then installs it IN PLACE
- * over the running title (AM_StartCiaInstallOverwrite) and asks to relaunch.
+ * What it does (never on the frame loop — AGENTS.md P5): one updater worker
+ * thread drives both the check and the install. While a download runs that worker
+ * acts as a coordinator: it spawns up to four short-lived download workers (one
+ * per concurrent HTTP Range stream, each joined before the install proceeds) and
+ * falls back to a single stream when the route will not serve ranges. On a check
+ * it queries archive.org first and GitHub only as a fallback, decides whether a
+ * newer build exists, and publishes the result. On the player's yes it downloads
+ * the CIA to the SD card, then installs it IN PLACE over the running title
+ * (plain AM_StartCiaInstall, not the Overwrite variant) and asks to relaunch.
  *
  * The worker copies the MusicStream idiom exactly (music_3ds.cpp): a class
  * owning a Thread + LightLock + volatile exit flag, threadCreate with a
@@ -42,6 +46,8 @@
 #include "3ds_updater/updater_ca.h"
 #include "3ds_updater/updater_host.h"
 #include "updater_policy.h"
+#include "updater_download_policy.h"
+#include "updater_download.h"
 
 namespace {
 
@@ -55,6 +61,17 @@ using updater_policy::ArchiveFacts;
 using updater_policy::ArchiveVerdict;
 using updater_policy::decide_archive;
 using updater_policy::archive_direct_url;
+
+/* The download engine (updater_download.h) owns the HTTP policy now, so the
+ * metadata fetch and the download transfers share one copy of it instead of
+ * drifting apart: same socket buffers, same redirect rules, same cancel probe. */
+using updater_download::apply_redirect_policy;
+using updater_download::sockopt_buffers;
+using updater_download::cancel_xferinfo;
+using updater_download::flag_read;
+using updater_download::flag_store;
+using updater_dl_policy::parse_hex32;
+using updater_dl_policy::parse_sha256_digest;
 
 /* ---- configuration / endpoints ---------------------------------------- */
 
@@ -88,6 +105,7 @@ constexpr Result AM_ALREADY_EXISTS = (Result)0xC8E083FC;
 struct UpdaterCfg {
     int   checked;                 /* opt-in master switch (default 0) */
     int   timeout_sec;             /* per-source network bound */
+    int   download_threads;        /* concurrent range streams (1..4) */
     char  archive_meta[256];
     char  archive_dl[512];
     char  github[256];
@@ -100,6 +118,10 @@ void cfg_set_defaults(UpdaterCfg *c)
 {
     c->checked = 0;
     c->timeout_sec = DEFAULT_TIMEOUT_SEC;
+    /* Four streams by default; 1 is a plain single-stream download with no range
+     * probe at all, which is what makes "is parallel actually faster here" a
+     * config edit instead of a rebuild. */
+    c->download_threads = updater_dl_policy::UPDATER_DEFAULT_DOWNLOAD_THREADS;
     snprintf(c->archive_meta, sizeof(c->archive_meta), "%s", g_host.archive_meta_url);
     snprintf(c->archive_dl,   sizeof(c->archive_dl),   "%s", g_host.archive_dl_url);
     snprintf(c->github,       sizeof(c->github),       "%s", g_host.github_url);
@@ -133,6 +155,7 @@ void cfg_parse_line(UpdaterCfg *c, char *line)
 
     if      (strcmp(key, "checked") == 0)          c->checked = atoi(val) ? 1 : 0;
     else if (strcmp(key, "timeout_sec") == 0)      { int t = atoi(val); if (t > 0) c->timeout_sec = t; }
+    else if (strcmp(key, "download_threads") == 0)  c->download_threads = updater_dl_policy::clamp_download_threads(atoi(val));
     else if (strcmp(key, "archive_url") == 0)      snprintf(c->archive_meta, sizeof(c->archive_meta), "%s", val);
     else if (strcmp(key, "archive_download_url") == 0) snprintf(c->archive_dl, sizeof(c->archive_dl), "%s", val);
     else if (strcmp(key, "github_url") == 0)       snprintf(c->github, sizeof(c->github), "%s", val);
@@ -162,6 +185,9 @@ void cfg_save(const UpdaterCfg *c)
     fprintf(f, "# checked=1 opts in to update checking on boot (default 0).\n");
     fprintf(f, "checked=%d\n", c->checked);
     fprintf(f, "timeout_sec=%d\n", c->timeout_sec);
+    fprintf(f, "# concurrent range streams while downloading (1 = single stream, max %d).\n",
+            updater_dl_policy::UPDATER_MAX_DOWNLOAD_THREADS);
+    fprintf(f, "download_threads=%d\n", c->download_threads);
     fprintf(f, "# remote endpoints (override to reuse this updater for another title).\n");
     fprintf(f, "archive_url=%s\n", c->archive_meta);
     fprintf(f, "archive_download_url=%s\n", c->archive_dl);
@@ -181,7 +207,10 @@ void local_version(int out[3])
     updater_host_local_version(out);
 }
 
-/* ---- curl write sinks -------------------------------------------------- */
+/* ---- curl write sink (metadata only) ----------------------------------- *
+ * The CIA download has its own sinks in updater_download.h (a part per thread,
+ * heap staging, digest feeding); this one is only for the small JSON manifests,
+ * which are buffered whole up to MANIFEST_CAP. */
 
 struct ManifestBuf {
     char  *data;
@@ -202,93 +231,6 @@ size_t manifest_write(char *ptr, size_t size, size_t nmemb, void *userp)
     m->len += add;
     m->data[m->len] = '\0';
     return add;
-}
-
-/* Redirects are the server's choice, not ours: archive.org moves
- * downloads between mirrors with 301/302s whenever it likes. So the
- * mechanism ACCOUNTS for them instead of avoiding them: follow up to
- * 10 hops, pin redirect protocols to HTTPS explicitly, and capture
- * curl's own error text on failure so the log says what the stack
- * actually refused. */
-void apply_redirect_policy(CURL *curl, char *errbuf)
-{
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 10L);
-    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
-    if (errbuf) curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf);
-}
-
-/* Socket buffers for every transfer (Steveice10/FBI PR #4, measured on
- * hardware there): the soc service's defaults cap the TCP receive
- * window over high-latency links. 48K/48K was their measured fastest
- * of the sizes the stack accepts (64K+ reliably breaks the TLS
- * handshake mid-flight). Errors are ignored; the stack clamps. */
-int updater_sockopt(void * /*userdata*/, curl_socket_t fd, curlsocktype /*purpose*/)
-{
-    int rcvbuf = 48 * 1024;
-    int sndbuf = 48 * 1024;
-    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, (const void *)&rcvbuf, sizeof(rcvbuf));
-    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, (const void *)&sndbuf, sizeof(sndbuf));
-    return CURL_SOCKOPT_OK;
-}
-
-/* Cancel for every transfer, including the parts no write callback sees
- * (connect, the TLS handshake, a stalled body): curl calls this at least
- * about once a second while a transfer runs, and a non-zero return aborts it
- * with CURLE_ABORTED_BY_CALLBACK. Without it a cancelled CHECK ran on to its
- * CURLOPT_TIMEOUT (timeout_sec per source, archive.org then GitHub), so a host
- * that shuts the updater down to take its memory back (shutdown() sets the
- * flag, then joins) could block for that long. NOT covered: the name lookup.
- * devkitPro's curl is built --disable-threaded-resolver and this library sets
- * NOSIGNAL, so getaddrinfo blocks with no callback; a cancel lands after it.
- * select_update_candidate() checks the flag between sources so a cancel does
- * not pay a second lookup. */
-int cancel_xferinfo_cb(void *userp, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
-{
-    const volatile bool *flag = (const volatile bool *)userp;
-    return (flag && *flag) ? 1 : 0;
-}
-
-/* Streams straight to the SD temp file. Aborts (returns != requested) if the
- * player cancels, the worker is exiting, or a write fails. */
-struct FileSink {
-    FILE  *file;
-    u64    written;
-    volatile bool *abort_flag;
-    volatile u64 *progress;   /* mirrors written for get_progress readers */
-    /* Staging: curl hands over <=16K chunks; flushing 64K at a time
-     * quarters the fwrite calls into the SD layer (FBI PR #4's shape). */
-    char   stage[64 * 1024];
-    size_t staged = 0;
-    bool flush()
-    {
-        if (staged == 0) return true;
-        size_t n = fwrite(stage, 1, staged, file);
-        if (n != staged) return false;
-        staged = 0;
-        return true;
-    }
-};
-
-size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
-{
-    FileSink *s = (FileSink *)userp;
-    size_t want = size * nmemb;
-    if (s->abort_flag && *s->abort_flag) return 0;
-    const char *in = ptr;
-    size_t left = want;
-    while (left > 0) {
-        size_t room = sizeof(s->stage) - s->staged;
-        size_t take = left < room ? left : room;
-        memcpy(s->stage + s->staged, in, take);
-        s->staged += take;
-        in += take;
-        left -= take;
-        if (s->staged == sizeof(s->stage) && !s->flush()) return 0;
-    }
-    s->written += want;
-    if (s->progress) *s->progress = s->written;
-    return want;
 }
 
 /* ---- the updater ------------------------------------------------------- */
@@ -330,15 +272,21 @@ class Updater {
     Thread        thread = nullptr;
     LightLock     lock = 0;
     LightLock     cfg_lock = 0;   /* cfg_ writes + cfg_save: main thread (set_enabled) vs worker */
-    volatile bool thread_exit = false;
-    volatile bool check_requested = false;
-    volatile bool install_requested = false;
-    volatile bool cancel_requested = false;
+    /* Cross-thread request flags. Plain ints, read and written only through the
+     * engine's __atomic_* helpers (flag_read/flag_store): the download workers
+     * created for a range download read cancel_requested from their own threads,
+     * and `volatile` alone is not synchronization (AGENTS.md P4). */
+    volatile int thread_exit = 0;
+    volatile int check_requested = 0;
+    volatile int install_requested = 0;
+    volatile int cancel_requested = 0;
 
     volatile UpdaterStatus status_ = UpdaterStatus::Idle;
     UpdaterResult result_ = {};
-    volatile u64  progress_done = 0;
-    volatile u64  progress_total = 0;
+    /* Progress lives in the engine's sink so a reader sees the aggregate the
+     * part threads are adding to atomically (monotonic, no torn 64-bit read on
+     * a 32-bit core). Written by the worker, read by the main thread. */
+    updater_download::Progress dl_progress_ = {};
 };
 
 /* ---- worker thread (MusicStream idiom) --------------------------------- */
@@ -356,15 +304,15 @@ void Updater::thread_entry(void *self)
 
 void Updater::thread_loop()
 {
-    while (!thread_exit) {
-        if (check_requested) {
-            check_requested = false;
-            cancel_requested = false;
+    while (!flag_read(&thread_exit)) {
+        if (flag_read(&check_requested)) {
+            flag_store(&check_requested, 0);
+            flag_store(&cancel_requested, 0);
             do_check();
         }
-        if (install_requested) {
-            install_requested = false;
-            cancel_requested = false;
+        if (flag_read(&install_requested)) {
+            flag_store(&install_requested, 0);
+            flag_store(&cancel_requested, 0);
             do_install();
         }
         svcSleepThread((s64)WORKER_POLL_MS * 1000 * 1000);
@@ -434,7 +382,7 @@ bool Updater::init()
         am_ready = true;
     }
 
-    thread_exit = false;
+    flag_store(&thread_exit, 0);
     thread = threadCreate(thread_entry, this, WORKER_STACK_SIZE, 0x28, -2, false);
     if (!thread) {
         updater_host_log("updater: threadCreate failed\n");
@@ -454,8 +402,8 @@ void Updater::shutdown()
     if (!initialized) return;
 
     if (thread) {
-        thread_exit = true;
-        cancel_requested = true;     /* unblock a running transfer's write cb */
+        flag_store(&thread_exit, 1);
+        flag_store(&cancel_requested, 1);  /* unblock a running transfer's write cb */
         threadJoin(thread, U64_MAX);
         threadFree(thread);
         thread = nullptr;
@@ -475,19 +423,19 @@ void Updater::start_check()
     if (status_ == UpdaterStatus::Checking) return;
     memset(&result_, 0, sizeof(result_));
     status_ = UpdaterStatus::Checking;
-    check_requested = true;
+    flag_store(&check_requested, 1);
 }
 
 void Updater::start_install()
 {
     if (!initialized || !thread) return;
     if (status_ != UpdaterStatus::UpdateAvailable) return;
-    install_requested = true;
+    flag_store(&install_requested, 1);
 }
 
 void Updater::cancel()
 {
-    cancel_requested = true;
+    flag_store(&cancel_requested, 1);
     if (status_ == UpdaterStatus::Downloading || status_ == UpdaterStatus::Installing ||
         status_ == UpdaterStatus::Checking) {
         status_ = UpdaterStatus::Cancelled;
@@ -505,8 +453,11 @@ void Updater::get_result(UpdaterResult *out)
 
 void Updater::get_progress(u64 *done, u64 *total)
 {
-    if (done)  *done  = progress_done;
-    if (total) *total = progress_total;
+    /* Safe from the main thread while a download runs: every counter is read
+     * with an atomic load, so a 64-bit byte count cannot be read half-updated
+     * on this 32-bit core, and the aggregate only ever grows within an attempt. */
+    if (done)  *done  = updater_download::progress_bytes(&dl_progress_);
+    if (total) *total = updater_download::progress_total(&dl_progress_);
 }
 
 void Updater::set_enabled(int on)
@@ -564,18 +515,20 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
 
     curl_easy_setopt(curl, CURLOPT_URL, (char *)url);
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
+    curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, sockopt_buffers);
     curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, manifest_write);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
     curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancel_xferinfo_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancel_xferinfo);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)&cancel_requested);
     char errbuf[CURL_ERROR_SIZE] = "";
     apply_redirect_policy(curl, errbuf);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)cfg_.timeout_sec);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
-    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
+    /* Non-deprecated form (curl 7.85+): restricts this transfer to HTTPS only,
+     * exactly as CURLOPT_PROTOCOLS/CURLPROTO_HTTPS did. */
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);   /* never disabled */
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_CAINFO, cfg_.ca_path);
@@ -697,7 +650,7 @@ bool Updater::select_update_candidate(UpdaterResult *res)
 
     /* Cancelled during the archive.org fetch: do not start a second
      * source (its blocking name lookup would delay a host's shutdown). */
-    if (cancel_requested) {
+    if (flag_read(&cancel_requested)) {
         return false;
     }
 
@@ -717,7 +670,7 @@ bool Updater::select_update_candidate(UpdaterResult *res)
     /* find the .cia asset object and take its url + size from the SAME source */
     const char *b = nullptr, *e = nullptr;
     bool have_asset = json_object_containing(gb.data, ".cia", &b, &e);
-    char url[512] = "", size_s[32] = "";
+    char url[512] = "", size_s[32] = "", digest[96] = "";
     if (have_asset) {
         size_t span = (size_t)(e - b);
         char *obj = (char *)malloc(span + 1);
@@ -725,6 +678,11 @@ bool Updater::select_update_candidate(UpdaterResult *res)
             memcpy(obj, b, span); obj[span] = '\0';
             json_string(obj, "browser_download_url", url, sizeof(url), nullptr);
             json_string(obj, "size", size_s, sizeof(size_s), nullptr);
+            /* GitHub publishes "digest": "sha256:<64 hex>" on release assets.
+             * It is the only integrity statement the GitHub route offers, and it
+             * is checked after the download (see do_install); a digest that is
+             * not exactly that shape is dropped rather than half-trusted. */
+            json_string(obj, "digest", digest, sizeof(digest), nullptr);
             free(obj);
         }
     }
@@ -745,6 +703,12 @@ bool Updater::select_update_candidate(UpdaterResult *res)
     snprintf(res->url, sizeof(res->url), "%s", url);
     res->size = strtoull(size_s, nullptr, 10);
     res->mtime = 0;
+    /* Only a digest that parses cleanly is carried into the result. The helper
+     * clears out on any rejection, and the explicit reset here means a value that
+     * is not exactly "sha256:<64 hex>" (or a bare 64-hex digest) can never leave a
+     * half-written digest in res->sha256 to be trusted at install time. */
+    res->sha256[0] = '\0';
+    if (!parse_sha256_digest(digest, res->sha256)) res->sha256[0] = '\0';
     res->remote[0] = remote[0]; res->remote[1] = remote[1]; res->remote[2] = remote[2];
     return true;
 }
@@ -760,7 +724,7 @@ void Updater::do_check()
     bool newer = select_update_candidate(&res);
 
     LightLock_Lock(&lock);
-    if (cancel_requested) {
+    if (flag_read(&cancel_requested)) {
         status_ = UpdaterStatus::Cancelled;
     } else if (res.error != UPDATER_ERR_NONE && !newer) {
         status_ = UpdaterStatus::Failed;     /* degrades silently — no popup */
@@ -822,6 +786,45 @@ Result open_sd_file_handle(const char *path, u32 flags, Handle *out)
     return FSUSER_OpenFileDirectly(out, ARCHIVE_SDMC, empty, p, flags, 0);
 }
 
+/* ---- the engine's errors, mapped --------------------------------------- *
+ * The download engine classifies more finely than the published API does -- it
+ * has to, because the difference between "this route ignores Range" and "this
+ * route is down" is what decides a fallback. The API stays small: every one of
+ * these degrades to the same thing on screen, one line, and the game keeps
+ * running. */
+
+int32_t map_download_error(updater_download::Error e)
+{
+    using updater_download::Error;
+    switch (e) {
+    case Error::Cancelled:        return UPDATER_ERR_CANCELLED;
+    case Error::Tls:              return UPDATER_ERR_TLS;
+    case Error::Http:             return UPDATER_ERR_HTTP;
+    case Error::ShortRead:        return UPDATER_ERR_SHORT_READ;
+    case Error::SizeMismatch:     return UPDATER_ERR_INTEGRITY;
+    case Error::ChecksumMismatch: return UPDATER_ERR_INTEGRITY;
+    case Error::Io:               return UPDATER_ERR_INSTALL;
+    case Error::NoUrl:            return UPDATER_ERR_NO_MANIFEST;
+    default:                      return UPDATER_ERR_NO_NETWORK;
+    }
+}
+
+const char *download_error_text(updater_download::Error e)
+{
+    using updater_download::Error;
+    switch (e) {
+    case Error::Cancelled:        return "cancelled";
+    case Error::Tls:              return "TLS failed";
+    case Error::Http:             return "server refused";
+    case Error::ShortRead:        return "incomplete download";
+    case Error::SizeMismatch:     return "size mismatch";
+    case Error::ChecksumMismatch: return "checksum mismatch";
+    case Error::Io:               return "cannot write temp file";
+    case Error::NoUrl:            return "no download URL";
+    default:                      return "download failed";
+    }
+}
+
 /* ---- install pass ------------------------------------------------------ */
 
 void Updater::do_install()
@@ -831,108 +834,123 @@ void Updater::do_install()
     res = result_;
     LightLock_Unlock(&lock);
 
-    progress_total = res.size;
-    progress_done = 0;
     status_ = UpdaterStatus::Downloading;
 
-    /* Free-space precheck against the known size (best effort). */
-    if (res.size != 0 && !sd_has_room(res.size + (64u * 1024u * 1024u))) {
-        LightLock_Lock(&lock);
-        result_.error = UPDATER_ERR_NO_SPACE;
-        snprintf(result_.error_text, sizeof(result_.error_text), "not enough free space");
-        status_ = UpdaterStatus::Failed;
-        LightLock_Unlock(&lock);
-        return;
-    }
-
-    /* 1. Stream the CIA to the SD card (atomic: the title is untouched until
-     *    the whole file is down). Redirects are the server's business --
-     *    archive.org moves downloads between mirrors whenever it likes --
-     *    so the mechanism accounts for them automatically: curl follows
-     *    up to 10 hops of any 3xx, and if a route still dies (a mirror
-     *    refusing, a TLS path the stack dislikes) the other known route
-     *    is tried. Every refusal is logged with curl's own error text. */
-    const char *routes[2] = { res.url, cfg_.archive_dl };
-    bool downloaded = false;
-    CURLcode last_rc = CURLE_FAILED_INIT;
-    long last_code = 0;
-    u64 written = 0;
-    for (int attempt = 0; attempt < 2 && !downloaded; attempt++) {
-        const char *url = routes[attempt];
-        if (!url || !url[0]) continue;
-        if (attempt > 0 && strcmp(url, routes[0]) == 0) break;
-        remove(g_host.temp_cia_path);
-        progress_done = 0;
-        char errbuf[CURL_ERROR_SIZE] = "";
-        CURLcode rc = CURLE_FAILED_INIT;
-        long code = 0;
-        u64 got = 0;
-        FILE *tmp = fopen(g_host.temp_cia_path, "wb");
-        if (!tmp) {
+    /* Free-space precheck against the known size (best effort). Range mode holds
+     * all the parts (one whole artifact) AND the file being reassembled at the
+     * same time; each part is deleted the moment it has been copied, so the peak
+     * is the artifact plus about one part (a quarter of it) -- roughly 1.25x the
+     * artifact -- plus the install's own working space, covered by the 64 MiB
+     * headroom. Both additions are overflow-guarded so a size near UINT64_MAX asks
+     * for "everything" instead of wrapping to a small number and passing. statvfs
+     * on sdmc is unreliable, so an unknown "0 free" never blocks a real update --
+     * the install API reports its own error instead. */
+    if (res.size != 0) {
+        u64 peak = res.size + res.size / 4u;          /* parts + reassembly peak */
+        if (peak < res.size) peak = UINT64_MAX;       /* overflow: ask for all */
+        const u64 HEADROOM = 64ull * 1024ull * 1024ull;
+        u64 required = peak + HEADROOM;
+        if (required < peak) required = UINT64_MAX;   /* overflow: ask for all */
+        if (!sd_has_room(required)) {
             LightLock_Lock(&lock);
-            result_.error = UPDATER_ERR_INSTALL;
-            snprintf(result_.error_text, sizeof(result_.error_text), "cannot open temp file");
+            result_.error = UPDATER_ERR_NO_SPACE;
+            snprintf(result_.error_text, sizeof(result_.error_text), "not enough free space");
             status_ = UpdaterStatus::Failed;
             LightLock_Unlock(&lock);
             return;
         }
-        CURL *curl = curl_easy_init();
-        if (curl) {
-            FileSink sink = { tmp, 0, &cancel_requested, &progress_done };
-            struct curl_slist *headers = curl_slist_append(nullptr, g_host.user_agent_header);
-            curl_easy_setopt(curl, CURLOPT_URL, url);
-            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-            curl_easy_setopt(curl, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
-            curl_easy_setopt(curl, CURLOPT_BUFFERSIZE, 64L * 1024L);
-            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, file_write_cb);
-            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
-            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancel_xferinfo_cb);
-            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, (void *)&cancel_requested);
-            apply_redirect_policy(curl, errbuf);
-            curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, (long)cfg_.timeout_sec);
-            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
-            curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 30L);
-            curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)CURLPROTO_HTTPS);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-            curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-            curl_easy_setopt(curl, CURLOPT_CAINFO, cfg_.ca_path);
-            curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-            rc = curl_easy_perform(curl);
-            if (rc == CURLE_OK && !sink.flush()) rc = CURLE_WRITE_ERROR;
-            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
-            curl_slist_free_all(headers);
-            curl_easy_cleanup(curl);
-            got = sink.written;
-        }
-        fclose(tmp);
-        last_rc = rc; last_code = code; written = got;
-        if (rc == CURLE_OK && code == 200) { downloaded = true; break; }
-        {
-            char logbuf[224];
-            snprintf(logbuf, sizeof(logbuf),
-                     "updater: download route %d failed rc=%d http=%ld err=%s\n",
-                     attempt, (int)rc, code, errbuf[0] ? errbuf : "(none)");
-            updater_host_log(logbuf);
-        }
-        if (cancel_requested) break;
     }
 
-    if (cancel_requested) { remove(g_host.temp_cia_path); status_ = UpdaterStatus::Cancelled; return; }
+    /* 1. Get the CIA onto the SD card and prove it is the published artifact
+     *    (atomic: the title is untouched until the whole verified file is down).
+     *    The engine probes for Range support, runs up to cfg_.download_threads
+     *    concurrent range streams when the route has it, reassembles the parts in
+     *    order while digesting them, and checks the size plus every published
+     *    checksum before it returns Ok. A route that ignores Range, a part that
+     *    answers with something other than the range it was given, or a worker
+     *    that could not start ends up as exactly ONE full transfer instead --
+     *    never a mixture of the two. Redirects stay the server's business (up to
+     *    10 hops of any 3xx), and if a route still dies the other known route is
+     *    tried. */
+    updater_download::Request req = {};
+    req.temp_path         = g_host.temp_cia_path;
+    req.ca_path           = cfg_.ca_path;
+    req.user_agent_header = g_host.user_agent_header;
+    req.timeout_sec       = cfg_.timeout_sec;
+    req.download_threads  = cfg_.download_threads;
+    req.expected_size     = res.size;
+    /* Integrity metadata is fail-closed. A checksum that is published but is not
+     * the exact shape that checksum is cannot be verified, and quietly dropping it
+     * would install the artifact against LESS than the source published -- so a
+     * malformed crc32 stops the install (UPDATER_ERR_INTEGRITY) instead of
+     * degrading to size-only. An EMPTY crc32 is not a rejection: GitHub publishes
+     * no crc32 (it publishes a sha256), and a source may publish neither, in which
+     * case the size is all there is to check and the engine logs that it verified
+     * the size only. */
+    req.have_crc32   = false;
+    req.expected_crc32 = 0;
+    if (res.crc32[0]) {
+        if (!parse_hex32(res.crc32, &req.expected_crc32)) {
+            char b[128];
+            snprintf(b, sizeof(b), "updater: published crc32 '%.15s' is not 8 hex digits\n",
+                     res.crc32);
+            updater_host_log(b);
+            LightLock_Lock(&lock);
+            result_.error = UPDATER_ERR_INTEGRITY;
+            snprintf(result_.error_text, sizeof(result_.error_text), "unusable published checksum");
+            status_ = UpdaterStatus::Failed;
+            LightLock_Unlock(&lock);
+            return;
+        }
+        req.have_crc32 = true;
+    }
+    if (res.sha256[0]) snprintf(req.expected_sha256, sizeof(req.expected_sha256), "%s", res.sha256);
+    req.cancel   = &cancel_requested;
+    req.progress = &dl_progress_;
+    updater_download::progress_set_total(&dl_progress_, res.size);
+
+    /* Routes: the accepted source's URL, plus the configured archive.org
+     * download URL ONLY when archive.org IS the accepted source. A GitHub
+     * release must not fall back to an archive.org artifact -- that pairs one
+     * source's version with another source's bytes, which is how an updater
+     * installs something nobody published as that release. (The old code offered
+     * the archive.org URL whatever the source had been.) */
+    const char *routes[2] = { res.url, nullptr };
+    int nroutes = 1;
+    if (res.source == UpdaterSource::ArchiveOrg && cfg_.archive_dl[0] &&
+        strcmp(cfg_.archive_dl, res.url) != 0) {
+        routes[1] = cfg_.archive_dl;
+        nroutes = 2;
+    }
+
+    updater_download::Result dr = {};
+    bool downloaded = false;
+    for (int attempt = 0; attempt < nroutes; attempt++) {
+        if (!routes[attempt] || !routes[attempt][0]) continue;
+        req.url = routes[attempt];
+        dr = updater_download::download_route(req);
+        if (dr.error == updater_download::Error::Ok) { downloaded = true; break; }
+        {
+            char logbuf[224];
+            snprintf(logbuf, sizeof(logbuf), "updater: route %d failed (%s) http=%ld rc=%d\n",
+                     attempt, updater_download::error_name(dr.error),
+                     (long)dr.http_code, (int)dr.curl_code);
+            updater_host_log(logbuf);
+        }
+        if (flag_read(&cancel_requested)) break;
+        /* A size or checksum disagreement is about the artifact, not the mirror:
+         * the other route serves the same bytes and would disagree the same way.
+         * Retrying a corrupt artifact is not a recovery. */
+        if (dr.error == updater_download::Error::SizeMismatch ||
+            dr.error == updater_download::Error::ChecksumMismatch) break;
+    }
+
     if (!downloaded) {
         remove(g_host.temp_cia_path);
+        if (flag_read(&cancel_requested)) { status_ = UpdaterStatus::Cancelled; return; }
         LightLock_Lock(&lock);
-        result_.error = (last_code != 0 && last_code != 200) ? UPDATER_ERR_HTTP : UPDATER_ERR_TLS;
-        snprintf(result_.error_text, sizeof(result_.error_text), "download failed");
-        status_ = UpdaterStatus::Failed;
-        LightLock_Unlock(&lock);
-        return;
-    }
-    if (res.size != 0 && written != res.size) {
-        remove(g_host.temp_cia_path);
-        LightLock_Lock(&lock);
-        result_.error = UPDATER_ERR_SHORT_READ;
-        snprintf(result_.error_text, sizeof(result_.error_text), "incomplete download");
+        result_.error = map_download_error(dr.error);
+        snprintf(result_.error_text, sizeof(result_.error_text), "%s", download_error_text(dr.error));
         status_ = UpdaterStatus::Failed;
         LightLock_Unlock(&lock);
         return;
@@ -1016,7 +1034,7 @@ void Updater::do_install()
     bool already_installed = false;
     size_t n;
     while (io_ok && (n = fread(chunk, 1, INSTALL_CHUNK, tmp)) > 0) {
-        if (cancel_requested) { io_ok = false; break; }
+        if (flag_read(&cancel_requested)) { io_ok = false; break; }
         u32 written = 0;
         Result wr = FSFILE_Write(installHandle, &written, offset, chunk, (u32)n, 0);
         if (R_FAILED(wr) || written != n) {
@@ -1033,15 +1051,15 @@ void Updater::do_install()
             io_ok = false; break;
         }
         offset += n;
-        progress_done = offset;
+        updater_download::progress_publish(&dl_progress_, offset);
     }
     free(chunk);
     fclose(tmp);
 
-    if (cancel_requested || !io_ok) {
+    if (flag_read(&cancel_requested) || !io_ok) {
         AM_CancelCIAInstall(installHandle);   /* atomic: no pending title left */
         remove(g_host.temp_cia_path);
-        if (cancel_requested) {
+        if (flag_read(&cancel_requested)) {
             status_ = UpdaterStatus::Cancelled;
         } else if (already_installed) {
             record_installed_artifact(res.size, res.mtime);

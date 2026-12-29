@@ -13,6 +13,11 @@ no version macros of its own. Everything host-specific is supplied at init.
 - Checks a **primary** source, then a **fallback**, for a newer version.
 - Streams the downloaded CIA straight into the install handle in bounded chunks,
   so a several-hundred-megabyte title never has to be buffered in RAM.
+- Downloads the CIA as up to four concurrent HTTP Range streams when the host
+  serves ranges, and verifies the reassembled file against the published size and
+  every checksum the source offered (archive.org CRC32, GitHub SHA-256) before
+  anything is installed. A disagreement is `UPDATER_ERR_INTEGRITY` and the temp
+  file is removed; nothing that did not verify is ever installed.
 - Installs in place over the running title with FBI's recipe
   (`AM_StartCiaInstall` after preparing the SD title database,
   512 KiB chunks, `AM_FinishCiaInstall`), after an
@@ -20,9 +25,11 @@ no version macros of its own. Everything host-specific is supplied at init.
   leaving a pending title behind if anything fails.
 - Relaunches by setting APT's chainloader to the title itself: the
   game then quits normally and the freshly installed build starts.
-- Runs **all** network, SD and install work on one worker thread. The main
-  thread only reads a published status, so a slow or dead network cannot stall a
-  frame.
+- Runs **all** network, SD and install work off the frame loop on one updater
+  worker thread. While a download is in flight that worker acts as a coordinator
+  and spawns up to four short-lived download workers (one per concurrent HTTP
+  Range stream), all joined before the install proceeds. The main thread only
+  reads a published status, so a slow or dead network cannot stall a frame.
 
 ## Requirements
 
@@ -88,6 +95,70 @@ Every endpoint in `UpdaterHostInfo` is only a default — each can be overridden
 runtime by the `key=value` config file at `cfg_path`, so a shipped title can be
 retargeted without a rebuild. Unknown keys are ignored, so a newer config never
 breaks an older build. Checking is **opt-in**: `checked=0` by default.
+
+## Downloading
+
+The CIA is fetched by `src/updater_download.h`. When more than one stream is
+configured (the default), the updater first sends one `Range: 0-0` probe:
+
+- A `206` whose `Content-Range` is exactly `bytes 0-0/TOTAL` (and that returned
+  the one byte asked for) proves the route serves ranges and gives the size. The
+  file is split into that many contiguous ranges and downloaded by up to
+  `download_threads` worker threads at once, each with its own curl handle, part
+  file, staging buffer and progress slot.
+- A `200`, a `206` with a malformed or unexpected `Content-Range`, a `206` that
+  sent the wrong number of bytes, or a non-`200`/`206` status such as
+  `416`/`405`/`400` all mean the route will not do ranges. The route is then
+  fetched with exactly **one** plain GET — the same single-stream path used when
+  `download_threads=1`. A worker thread that cannot be created, or a temp path too
+  long to name a part file, also falls back to the single stream.
+- Only a probe that fails for **network or TLS** reasons is treated as a route
+  failure with no fallback, so a dead mirror is not hidden behind a slow one.
+
+The parts are copied into the temp file in order, each deleted as soon as it is
+copied and the copy digested as it goes, so peak SD use is the artifact plus about
+one part rather than twice the artifact. The free-space precheck accounts for that
+peak (about 1.25x the artifact) plus headroom.
+
+**Config:** `download_threads` (default 4, range 1–4) is a `key=value` line in
+`updater.cfg`; `1` is a plain single-stream download with no range probe at all,
+which makes a single-versus-parallel comparison a config edit instead of a
+rebuild.
+
+**Checksums:** after the last byte the size and every published checksum are
+checked — archive.org's per-file CRC32 and GitHub's release-asset SHA-256 digest
+(`sha256:<64 hex>`). CRC32 is computed with a table-driven standard zlib CRC-32
+(no zlib dependency); SHA-256 uses the mbedtls already linked for TLS. A source
+that publishes neither is still checked against the published size, and the log
+says only the size was verified. A published checksum that is present but not the
+exact shape that checksum is fails the install closed rather than silently
+verifying less.
+
+**Threads, stack and memory:** the coordinator creates the part threads and joins
+every one on every path (success, cancel, error, partial startup); none is detached
+and none outlives the call. Each part's file, staging buffer, curl handle and
+progress slot belong to exactly one thread. The only shared state is the
+cancel/abort flags and the progress counters, accessed through atomic helpers.
+Each worker's first statement is `updater_host_thread_init()` (FPSCR is
+per-thread). Memory while downloading is one 128 KiB stack plus one 64 KiB heap
+staging buffer per active stream, on top of the curl/mbedtls handshake state and
+the host's 4 MiB socket arena — a host with a tight main heap should lower
+`download_threads` rather than discover the limit mid-download.
+
+**Cancellation:** `updater_cancel()` aborts every in-flight stream within about a
+second (a curl progress callback checks the cancel flag), including the parts no
+write callback sees. DNS lookups still cannot be interrupted (devkitPro's curl has
+no threaded resolver).
+
+**Route fallback:** the download always comes from the accepted source. The
+archive.org download URL is tried as a second route **only** when archive.org is
+the accepted source — a GitHub release never falls back to an archive.org
+artifact, because that would pair one source's version with another's bytes.
+
+The host still integrates by compiling exactly one file, `src/updater_3ds.cpp`;
+the engine is header-only (`src/updater_download.h`,
+`src/updater_download_policy.h`) and needs no extra translation unit or link
+dependency beyond libcurl and mbedtls.
 
 ## Behaviour worth knowing
 
