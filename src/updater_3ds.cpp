@@ -29,6 +29,7 @@
 #include <3ds.h>
 #include <curl/curl.h>
 #include <sys/socket.h>
+#include <poll.h>               /* pollfd/nfds_t for the __wrap_poll below */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,10 +68,15 @@ UpdaterHostInfo g_host = {};
 
 /* Worker sizing. The TLS handshake (mbedtls X.509 + record layer) is the stack
  * hog; 128 KiB is a conservative guess that MUST be confirmed on device — a
- * worker stack overflow is silent corruption in the network path. The network
- * context buffer is the usual 4 MiB libctru socket arena. */
+ * worker stack overflow is silent corruption in the network path.
+ * The network context buffer is 1 MiB, NOT the usual 4 MiB libctru arena: the
+ * 3dsDL downloader runs its whole TLS/HTTP stack on a 1 MiB soc buffer on the
+ * same hardware, and on a CIA in 64 MB mode every MiB here comes straight out
+ * of the main heap the game needs (vault: 40-incidents/2026-12-01-updater-held-
+ * 4mb-main-heap-cia-oom). Dropping 4 MiB -> 1 MiB hands ~3 MiB back — which is
+ * what pays for the bigger buffer pool and the four TLS sessions below. */
 constexpr u32  WORKER_STACK_SIZE = 128 * 1024;
-constexpr u32  SOC_BUFFER_SIZE   = 4 * 1024 * 1024;
+constexpr u32  SOC_BUFFER_SIZE   = 1 * 1024 * 1024;
 constexpr int  WORKER_POLL_MS    = 25;
 
 /* Bounded buffers: the manifest is small (metadata JSON); the CIA is streamed
@@ -89,7 +95,7 @@ constexpr Result AM_ALREADY_EXISTS = (Result)0xC8E083FC;
 struct UpdaterCfg {
     int   checked;                 /* opt-in master switch (default 0) */
     int   timeout_sec;             /* per-source network bound */
-    int   connections;             /* parallel range downloads, clamped 1..4 (default 2) */
+    int   connections;             /* parallel range downloads, clamped 1..4 (default 4) */
     char  archive_meta[256];
     char  archive_dl[512];
     char  github[256];
@@ -102,8 +108,10 @@ void cfg_set_defaults(UpdaterCfg *c)
 {
     c->checked = 0;
     c->timeout_sec = DEFAULT_TIMEOUT_SEC;
-    c->connections = 2;            /* Old 3DS memory safety: 2 parts by default; the pool buffer
-                                    * size adapts to what the heap can give (see README) */
+    c->connections = 4;            /* the 3dsDL shape: 4 range connections by default. The pool
+                                    * budget (DL_POOL_BUDGET) is sized for 4 x 256 KiB + curl buffers;
+                                    * a heap that cannot give four TLS sessions sheds parts on the
+                                    * same route (see download_multi), it never dies */
     snprintf(c->archive_meta, sizeof(c->archive_meta), "%s", g_host.archive_meta_url);
     snprintf(c->archive_dl,   sizeof(c->archive_dl),   "%s", g_host.archive_dl_url);
     snprintf(c->github,       sizeof(c->github),       "%s", g_host.github_url);
@@ -167,10 +175,10 @@ void cfg_save(const UpdaterCfg *c)
     fprintf(f, "# checked=1 opts in to update checking on boot (default 0).\n");
     fprintf(f, "checked=%d\n", c->checked);
     fprintf(f, "timeout_sec=%d\n", c->timeout_sec);
-    fprintf(f, "# connections=1..4 parallel HTTP range downloads of the CIA (default 2; 1 = single stream).\n");
-    fprintf(f, "# The writer pool is one buffer per connection; its size adapts 256K->16K to the\n");
-    fprintf(f, "# free heap, always leaving room for one TLS session per connection, and sheds\n");
-    fprintf(f, "# connections only when the heap cannot give that at all.\n");
+    fprintf(f, "# connections=1..4 parallel HTTP range downloads of the CIA (default 4; 1 = single stream).\n");
+    fprintf(f, "# The writer pool is one buffer per connection inside a fixed budget; its size\n");
+    fprintf(f, "# adapts 256K->16K, it sheds a connection when a shape cannot be allocated or a\n");
+    fprintf(f, "# TLS session does not fit, and falls back to the single stream only at the floor.\n");
     fprintf(f, "connections=%d\n", c->connections);
     fprintf(f, "# remote endpoints (override to reuse this updater for another title).\n");
     fprintf(f, "archive_url=%s\n", c->archive_meta);
@@ -257,6 +265,68 @@ int cancel_xferinfo_cb(void *userp, curl_off_t, curl_off_t, curl_off_t, curl_off
 {
     const volatile bool *flag = (const volatile bool *)userp;
     return (flag && *flag) ? 1 : 0;
+}
+
+/* ---- shared DNS + TLS session cache ---------------------------------------
+ * Every easy handle this library creates (the metadata fetches, one per multi
+ * part, the single-stream download) points at ONE process-wide CURLSH sharing
+ * the DNS cache and the TLS session-resumption tickets. Route failover, a shed
+ * retry and the next check in the same session then skip the name lookup and
+ * most of a second handshake instead of re-resolving and re-verifying from zero
+ * (3dsDL's net::sharedCache — its study measured the repeated CA parse +
+ * handshake as a fixed cost per connection). Only the worker thread ever uses a
+ * handle, so nothing is truly concurrent here; the lock callbacks exist because
+ * curl REQUIRES them once anything is shared, and they stay correct if a future
+ * host drives the library from more than one thread. No CONNECT share: two
+ * parts on one connection is not what ranges are for. */
+CURLSH *g_share = nullptr;
+constexpr int SHARE_LOCK_SLOTS = 8;      /* curl_lock_data runs NONE(0)..CONNECT(6) */
+LightLock g_share_locks[SHARE_LOCK_SLOTS];
+bool g_share_locks_ready = false;
+
+void share_lock_cb(CURL *, curl_lock_data data, curl_lock_access, void *)
+{
+    const int i = (int)data;
+    if (i >= 0 && i < SHARE_LOCK_SLOTS) LightLock_Lock(&g_share_locks[i]);
+}
+
+void share_unlock_cb(CURL *, curl_lock_data data, void *)
+{
+    const int i = (int)data;
+    if (i >= 0 && i < SHARE_LOCK_SLOTS) LightLock_Unlock(&g_share_locks[i]);
+}
+
+/* Idempotent: repeated init()/shutdown() cycles rebuild it. A failure leaves
+ * g_share null and every handle simply keeps its own cache — the old behaviour. */
+void share_acquire()
+{
+    if (g_share) return;
+    if (!g_share_locks_ready) {
+        for (int i = 0; i < SHARE_LOCK_SLOTS; i++) LightLock_Init(&g_share_locks[i]);
+        g_share_locks_ready = true;
+    }
+    g_share = curl_share_init();
+    if (!g_share) {
+        updater_host_log("updater: share init failed, no DNS/session cache\n");
+        return;
+    }
+    curl_share_setopt(g_share, CURLSHOPT_LOCKFUNC, share_lock_cb);
+    curl_share_setopt(g_share, CURLSHOPT_UNLOCKFUNC, share_unlock_cb);
+    if (curl_share_setopt(g_share, CURLSHOPT_SHARE, (long)CURL_LOCK_DATA_DNS) != CURLSHE_OK ||
+        curl_share_setopt(g_share, CURLSHOPT_SHARE, (long)CURL_LOCK_DATA_SSL_SESSION) != CURLSHE_OK) {
+        updater_host_log("updater: share setup failed, no DNS/session cache\n");
+        curl_share_cleanup(g_share);
+        g_share = nullptr;
+    }
+}
+
+/* Must run while curl is globally initialized and after the worker is joined
+ * (the worker was the only handle user). */
+void share_release()
+{
+    if (!g_share) return;
+    curl_share_cleanup(g_share);
+    g_share = nullptr;
 }
 
 /* ---- measurement (run-data/TODO.md 11.1) ----------------------------------
@@ -380,47 +450,52 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  *    exit / write_error (no busy-spin; a 2 ms poll is noise against a 256 KiB
  *    SD write).
  *
- * MEMORY (Old 3DS, the game keeps ~10 MiB of main heap; measured 2026-12-29):
- *   soc buffer 4 MiB + worker 128 KiB (both existing) + writer 64 KiB
- *   + buffer pool (parts) x buf_size from a FIXED conservative budget
- *     DL_POOL_BUDGET = 96 KiB covering the pool AND every connection's curl
- *     receive buffer min(8 KiB, buf_size); buf_size is adaptive over
- *     {256K,128K,64K,32K,16K} but ONLY within that budget
- *   + one extra TLS session per added connection (mbedTLS state, roughly
- *     150-250 KiB each, honest estimate not measured). Default connections=2;
- *   4 is the tested ceiling (cfg clamps). Three measured hardware outcomes, all
- *   from the Old 3DS appliance bench (2026-12-29): (a) the fixed 256 KiB pool
- *   could not be allocated at all (bench c2), so EVERY connections=2 download
- *   silently degraded to a single stream; (b) the malloc-only adaptive pool DID
- *   allocate (3 x 128 KiB at parts=2 on c2, 5 x 64 KiB at parts=4 on c4) and
- *   then every TLS session OOMed - rc=35 "mbedTLS: ssl_init failed", rc=27
- *   "Failed sending HTTP request", rc=77 CA-cert read "PK - Memory allocation
- *   failed"; (c) the next attempt sized the pool against the FREE HEAP
- *   (mallinfo) with a per-connection TLS reserve, and that reserve REJECTED the
- *   working small plans outright: the c2 heap probe read fordblks ~352 KiB, the
- *   parts=2 reserve alone was 360448 B, so the ladder logged "multi buffers
- *   unavailable, single stream" and never even tried the shape that had
- *   allocated in (b). mallinfo().fordblks is unreliable in both directions
- *   here - it undercounts app-heap that was never sbrk'd (rejecting plans that
- *   work) and says nothing about contiguity (admitting shapes that starve
- *   TLS) - so selection no longer depends on it at all. The pool now takes a
- *   FIXED conservative budget (DL_POOL_BUDGET below) and the whole remaining
- *   heap is left for the mbedTLS sessions. Selection: for the requested part
- *   count take the largest ladder size B with
+ * MEMORY (Old 3DS, the game keeps ~10 MiB of main heap; measured 2026-12-29,
+ * reshaped 2026-12-30 to the 3dsDL downloader's numbers):
+ *   soc buffer 1 MiB (3dsDL runs its whole downloader on 1 MiB; the older 4 MiB
+ *   libctru default was eating the heap the TLS sessions need - see the worker
+ *   sizing comment above) + worker 128 KiB + writer 64 KiB
+ *   + buffer pool (parts) x buf_size PLUS one curl receive buffer per connection
+ *     min(DL_CURL_BUF_MAX, buf_size), all from a FIXED conservative budget
+ *     DL_POOL_BUDGET = 1536 KiB; buf_size is adaptive over
+ *     {256K,128K,64K,32K,16K} but ONLY within that budget. At the default
+ *     connections=4 that is exactly 3dsDL's shape: 4 x 256 KiB pool buffers +
+ *     4 x 128 KiB curl buffers = 1536 KiB.
+ *   + one mbedTLS session per connection (roughly 150-250 KiB each, honest
+ *     estimate not measured), which now live in the ~3 MiB the smaller soc
+ *     buffer gave back. Default connections=4; 4 is the tested ceiling (cfg
+ *   clamps). The measured history that shaped this, all from the Old 3DS
+ *   appliance bench: (a) 2026-12-29, with the 4 MiB soc buffer: a fixed 256 KiB
+ *   pool could not be allocated at all (bench c2), so EVERY connections=2
+ *   download silently degraded to a single stream; (b) a malloc-only adaptive
+ *   pool DID allocate (3 x 128 KiB at parts=2 on c2, 5 x 64 KiB at parts=4 on
+ *   c4) and then every TLS session OOMed - rc=35 "mbedTLS: ssl_init failed",
+ *   rc=27 "Failed sending HTTP request", rc=77 CA-cert read "PK - Memory
+ *   allocation failed"; (c) sizing the pool against the FREE HEAP (mallinfo)
+ *   with a per-connection TLS reserve then REJECTED the working small plans
+ *   outright (c2 fordblks ~352 KiB < the 360448 B parts=2 reserve), and
+ *   mallinfo().fordblks proved unreliable in both directions - it undercounts
+ *   app-heap that was never sbrk'd and says nothing about contiguity - so
+ *   selection does not depend on it. The pool therefore takes a FIXED budget
+ *   (DL_POOL_BUDGET below) and the whole remaining heap is left for the mbedTLS
+ *   sessions. Selection: for the requested part count take the largest ladder
+ *   size B with
  *       parts*B + parts*min(DL_CURL_BUF_MAX, B) <= DL_POOL_BUDGET
  *   whose malloc succeeds; when no size allocates at this part count, shed a
  *   part (down to 2); when even 2 x 16 KiB cannot be allocated, the download
- *   degrades to the single-stream path, and it never fails from that. On the
- *   appliance this picks 2 parts x 32 KiB (80 KiB of budget) at connections=2
- *   and 4 parts x 16 KiB (96 KiB) at connections=4; whether two and four
- *   mbedTLS sessions then fit in what the heap has left is the open hardware
- *   question this budget is sized for. The appliance ANSWERED on 2026-12-30: at connections=2 two
- *   mbedTLS sessions fit (bench c2: 2 x 32 KiB, http=206, byte-exact, ~99 kbps); at connections=4
- *   they did not (bench c4: the 4 x 16 KiB pool allocated, parts 0/1 downloaded, parts 2/3 died at
- *   SEND with rc=27 "Failed sending HTTP request" got=0 - curl out of memory for the TLS record
- *   buffers). So a multi attempt that fails that way now SHEDS a part and retries the SAME route
- *   (see download_multi): each shed connection hands its mbedTLS session's heap back to the
- *   sessions that remain, down to the 2-part floor, and only then falls back to the single stream.
+ *   degrades to the single-stream path, and it never fails from that. Under the
+ *   96 KiB budget of 2026-12-29 the appliance picked 2 x 32 KiB (parts=2) and
+ *   4 x 16 KiB (parts=4), and it ANSWERED the TLS question on 2026-12-30: at
+ *   connections=2 two mbedTLS sessions fit (bench c2: 2 x 32 KiB, http=206,
+ *   byte-exact, ~99 kbps); at connections=4 they did not (bench c4: the pool
+ *   allocated, parts 0/1 downloaded, parts 2/3 died at SEND with rc=27 "Failed
+ *   sending HTTP request" got=0 - curl out of memory for the TLS record
+ *   buffers). So a multi attempt that fails that way SHEDS a part and retries
+ *   the SAME route (see download_multi): each shed connection hands its mbedTLS
+ *   session's heap back to the sessions that remain, down to the 2-part floor,
+ *   and only then falls back to the single stream. With the soc buffer at 1 MiB
+ *   and the budget at 1536 KiB the four-session question is open again on
+ *   hardware - the shed loop is the safety net while it is answered.
  *
  * RANGE SAFETY: a part's header callback aborts the transfer unless the FINAL
  * response (after any redirects) is 206 with a Content-Range total matching
@@ -430,8 +505,8 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  */
 
 /* Pool buffer size ladder, tried largest to smallest (see MEMORY above: the Old 3DS heap
- * cannot always give 3 x 256 KiB, and a fixed 256 KiB pool degraded every connection on the
- * appliance). download_multi tries the REQUESTED part count at every size that fits the heap
+ * could not always give the fixed 256 KiB pool, and every degraded connection cost the whole
+ * multi win). download_multi tries the REQUESTED part count at every size that fits the pool
  * budget before shedding a part, so the part count survives and the buffers shrink
  * first. A part is ALSO shed (whole attempt retried on the same route) when the attempt fails
  * with a resource/TLS-init curl code at zero bytes - the Old 3DS c4 outcome where four TLS
@@ -442,28 +517,35 @@ constexpr size_t DL_BUF_SIZES[] = { 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024
 constexpr int    DL_BUF_SIZES_N = (int)(sizeof DL_BUF_SIZES / sizeof DL_BUF_SIZES[0]);
 constexpr size_t DL_BUF_MAX     = DL_BUF_SIZES[0];   /* tried first: New 3DS / roomy heap keeps 256 KiB */
 
-/* The pool's FIXED total budget (Old 3DS appliance bench, 2026-12-29). The heap
- * that is left after the pool is what every mbedTLS session has to live in
- * (~150-250 KiB each, estimated), and the measured history is in MEMORY above:
- * a bigger pool that leaves TLS nothing always fails (rc=27/35/77), and sizing
- * the pool against mallinfo() instead rejected the shapes that work. So the
- * pool takes a fixed, deliberately small allowance and the heap keeps the rest.
- * A shape (P parts, buffer size B) is tried only when
+/* The pool's FIXED total budget (Old 3DS appliance bench 2026-12-29/30, reshaped
+ * 2026-12-30 to the 3dsDL downloader's numbers). The heap that is left after the
+ * pool is what every mbedTLS session has to live in (~150-250 KiB each,
+ * estimated), and the measured history is in MEMORY above: a bigger pool that
+ * leaves TLS nothing always fails (rc=27/35/77), and sizing the pool against
+ * mallinfo() instead rejected the shapes that work. So the pool takes a fixed
+ * allowance and the heap keeps the rest - and because the soc buffer dropped
+ * 4 MiB -> 1 MiB (3dsDL's size), that allowance can now BE 3dsDL's shape:
+ * 4 connections x 256 KiB pool buffers + 4 x 128 KiB curl receive buffers =
+ * exactly 1536 KiB, with the ~3 MiB the soc buffer gave back holding the four
+ * TLS sessions. A shape (P parts, buffer size B) is tried only when
  *     P*B + P*min(DL_CURL_BUF_MAX, B)  <=  DL_POOL_BUDGET
  * - the pool AND every connection's curl receive buffer inside the budget,
- * nothing counted twice. At 96 KiB that admits 2 x 32 KiB (80 KiB used) at
- * parts=2 and 4 x 16 KiB (96 KiB) at parts=4 on the appliance - the largest
- * ladder sizes the budget allows, and the sizes the host suite pins (S33). */
-constexpr size_t DL_POOL_BUDGET      =  96 * 1024;   /* pool + curl receive buffers, TOTAL */
-constexpr size_t DL_CURL_BUF_MAX     =   8 * 1024;   /* per-easy CURLOPT_BUFFERSIZE cap in multi */
+ * nothing counted twice. That admits 2 x 256 KiB (768 KiB used) at parts=2 and
+ * 4 x 256 KiB (1536 KiB) at parts=4 - the largest ladder sizes, and the shapes
+ * the host suite pins (S33). */
+constexpr size_t DL_POOL_BUDGET      = 1536 * 1024;  /* pool + curl receive buffers, TOTAL */
+constexpr size_t DL_CURL_BUF_MAX     =  128 * 1024;  /* per-easy CURLOPT_BUFFERSIZE cap in multi */
 
 #ifdef TUROK_UPDATER_HOSTTEST
 /* host-test hooks: the test's --wrap=malloc injector needs the ladder to fail ONLY pool
- * allocations (curl's own buffers are 64 KiB+1 single-stream and 8 KiB+1 multi, and must keep
- * working), and the budget tests read back what the pool actually chose. The pool plan is a
+ * allocations (curl's own buffers are 64 KiB+1 single-stream and 128 KiB+1 multi, and must
+ * keep working), and the budget tests read back what the pool actually chose - including the
+ * budget and the curl-buffer cap themselves, so no test hardcodes them. The pool plan is a
  * fixed function of the part count now (DL_POOL_BUDGET), so there is nothing heap-shaped to
  * inject - which is exactly what S33c proves. */
 extern "C" int updater_ht_dl_buf_size(void) { return (int)DL_BUF_MAX; }
+extern "C" long long updater_ht_pool_budget(void) { return (long long)DL_POOL_BUDGET; }
+extern "C" int updater_ht_curl_buf_max(void) { return (int)DL_CURL_BUF_MAX; }
 extern "C" int updater_ht_buf_size_count(void) { return DL_BUF_SIZES_N; }
 extern "C" int updater_ht_buf_size_at(int i) { return (i >= 0 && i < DL_BUF_SIZES_N) ? (int)DL_BUF_SIZES[i] : -1; }
 extern "C" int updater_ht_is_buf_size(int sz)
@@ -799,6 +881,7 @@ class Updater {
     bool          initialized = false;
     bool          curl_ready = false;
     bool          soc_ready = false;
+    bool          sslc_ready = false;
     bool          am_ready = false;
     u32          *soc_buffer = nullptr;
 
@@ -881,16 +964,39 @@ bool Updater::init()
         return true;
     }
     curl_ready = true;
+    share_acquire();      /* one DNS + TLS session cache for every handle below */
 
     soc_buffer = (u32 *)memalign(0x1000, SOC_BUFFER_SIZE);
     if (!soc_buffer || socInit(soc_buffer, SOC_BUFFER_SIZE) != 0) {
         updater_host_log("updater: socInit failed (no wifi?), update checking disabled\n");
         if (soc_buffer) { free(soc_buffer); soc_buffer = nullptr; }
+        share_release();
         curl_global_cleanup(); curl_ready = false;
         initialized = true;
         return true;
     }
     soc_ready = true;
+
+    /* devkitPro's mbedTLS draws its random numbers through
+     * sslcGenerateRandomData and never checks the result: with no open SSLC
+     * session every TLS handshake is keyed from whatever happens to be on the
+     * stack (3dsDL's Services::start opens sslcInit(0) for exactly this
+     * reason). Non-fatal here: log and carry on — a console without the ssl
+     * service still gets a working handshake, weakly keyed, which is what every
+     * build before this had. The host test never compiles this (no __3DS__). */
+#ifdef __3DS__
+    {
+        const Result ssr = sslcInit(0);
+        if (R_FAILED(ssr)) {
+            char b[96];
+            snprintf(b, sizeof b, "updater: sslcInit failed r=0x%08lX (TLS random will be weak)\n",
+                     (unsigned long)ssr);
+            updater_host_log(b);
+        } else {
+            sslc_ready = true;
+        }
+    }
+#endif
 
     /* AM serves every install call below (and the title lookups).
      * Without amInit the service handle is invalid and they all fail
@@ -902,8 +1008,12 @@ bool Updater::init()
             char b[96];
             snprintf(b, sizeof(b), "updater: amInit failed r=0x%08lX, install disabled\n", (unsigned long)amr);
             updater_host_log(b);
+#ifdef __3DS__
+            if (sslc_ready) { sslcExit(); sslc_ready = false; }
+#endif
             socExit(); soc_ready = false;
             free(soc_buffer); soc_buffer = nullptr;
+            share_release();
             curl_global_cleanup(); curl_ready = false;
             initialized = true;
             return true;   /* inert, not a boot failure */
@@ -915,8 +1025,12 @@ bool Updater::init()
     thread = threadCreate(thread_entry, this, WORKER_STACK_SIZE, 0x28, -2, false);
     if (!thread) {
         updater_host_log("updater: threadCreate failed\n");
+#ifdef __3DS__
+        if (sslc_ready) { sslcExit(); sslc_ready = false; }
+#endif
         socExit(); soc_ready = false;
         free(soc_buffer); soc_buffer = nullptr;
+        share_release();
         curl_global_cleanup(); curl_ready = false;
         initialized = true;
         return true;
@@ -937,7 +1051,13 @@ void Updater::shutdown()
         threadFree(thread);
         thread = nullptr;
     }
+    /* The worker is joined: it was the only user of the shared caches, so the
+     * CURLSH goes away here (while curl is still globally initialized). */
+    share_release();
     if (am_ready) { amExit(); am_ready = false; }
+#ifdef __3DS__
+    if (sslc_ready) { sslcExit(); sslc_ready = false; }   /* before socExit, 3dsDL's order */
+#endif
     if (soc_ready) { socExit(); soc_ready = false; }
     if (soc_buffer) { free(soc_buffer); soc_buffer = nullptr; }
     if (curl_ready) { curl_global_cleanup(); curl_ready = false; }
@@ -1061,6 +1181,7 @@ bool Updater::fetch(const char *url, ManifestBuf *out, int *http_code)
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
     curl_easy_setopt(curl, CURLOPT_CAINFO, cfg_.ca_path);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    if (g_share) curl_easy_setopt(curl, CURLOPT_SHARE, g_share);
 
     CURLcode rc = curl_easy_perform(curl);
     long code = 0;
@@ -1434,8 +1555,9 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
     }
     {   /* One line per multi download: the shape the fixed budget chose and the bytes
          * of it the pool actually took. This is the visible proof the budget worked (the
-         * Old 3DS shows 2 x 32 KiB at connections=2 where New 3DS keeps the same plan -
-         * the plan is heap-independent by design), and the runner and host tests parse it. */
+         * Old 3DS and New 3DS show the same plan - 2 x 256 KiB at connections=2,
+         * 4 x 256 KiB at connections=4 - the plan is heap-independent by design), and
+         * the runner and host tests parse it. */
         char mb[160];
         snprintf(mb, sizeof mb,
                  "updater: multi buffers %d x %u KiB (parts=%d) pool_bytes=%lld\n",
@@ -1533,10 +1655,11 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
         /* Per-easy receive buffer: curl reads the socket into this before handing chunks to
          * part_write_cb, so in multi every connection holds one on the main heap ON TOP of the
          * pool — the fixed budget above counts exactly min(DL_CURL_BUF_MAX, buf_size) per part,
-         * so this setopt must stay equal to that value or the budget lies. 8 KiB is small on
-         * purpose: the socket keeps its own 48 KiB SO_RCVBUF (updater_sockopt), so this is
-         * only curl's copy-out buffer, and every KiB here is a KiB taken from the TLS reserve.
-         * The single-stream path keeps its 64 KiB unchanged. */
+         * so this setopt must stay equal to that value or the budget lies. The cap is 128 KiB
+         * (3dsDL's measured curl buffer size): the socket keeps its own 48 KiB SO_RCVBUF
+         * (updater_sockopt), so this is curl's copy-out buffer, and every KiB here is a KiB
+         * taken from the heap the TLS sessions live in — the budget counts it precisely so the
+         * shape stays affordable. The single-stream path keeps its 64 KiB unchanged. */
         curl_easy_setopt(q.easy, CURLOPT_BUFFERSIZE,
                          (long)(w.buf_size < DL_CURL_BUF_MAX ? w.buf_size : DL_CURL_BUF_MAX));
         curl_easy_setopt(q.easy, CURLOPT_WRITEFUNCTION, part_write_cb);
@@ -1556,6 +1679,7 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
         curl_easy_setopt(q.easy, CURLOPT_CAINFO, cfg_.ca_path);
         curl_easy_setopt(q.easy, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(q.easy, CURLOPT_PRIVATE, (void *)&q);
+        if (g_share) curl_easy_setopt(q.easy, CURLOPT_SHARE, g_share);
         curl_multi_add_handle(m, q.easy);
         added++;
     }
@@ -1834,6 +1958,11 @@ void Updater::do_install()
             LightLock_Unlock(&lock);
             return;
         }
+        /* FileSink stages 64 KiB itself and fwrites whole buffers; stdio's own
+         * buffering would copy those bytes a second time AND split them into
+         * its small default chunks on the way to the FS service. Unbuffered:
+         * every fwrite is one whole staged SD write. */
+        setvbuf(tmp, nullptr, _IONBF, 0);
         CURL *curl = curl_easy_init();
         if (curl) {
             FileSink sink = { tmp, 0, &cancel_requested, &progress_done, &lock };
@@ -1856,6 +1985,7 @@ void Updater::do_install()
             curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
             curl_easy_setopt(curl, CURLOPT_CAINFO, cfg_.ca_path);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+            if (g_share) curl_easy_setopt(curl, CURLOPT_SHARE, g_share);
             const u64 perf_t0 = now_ms();
             rc = curl_easy_perform(curl);
             if (rc == CURLE_OK && !sink.flush()) rc = CURLE_WRITE_ERROR;
@@ -2139,6 +2269,43 @@ void Updater::relaunch()
 Updater g_updater;
 
 } // namespace
+
+#ifdef __3DS__
+/* ---- poll() stepped OUTSIDE the soc service (3dsDL's socket_wait.cpp) -------
+ * libctru's poll blocks INSIDE the soc service: while curl waits there, the soc
+ * worker is parked with it. curl_multi_wait lands in that wait once per poll.
+ * This wrap moves the sleeping to the CALLING thread: poll(0) asks the service,
+ * svcSleepThread sleeps here — 1 ms for the first 5 ms of a wait, 5 ms until
+ * 50 ms, 20 ms after (3dsDL's measured ladder: quick while a transfer starts,
+ * cheap once it settles). A timed wait with no fds sleeps here outright: libctru
+ * answers those with EINVAL and curl then spins. It only becomes active when
+ * the host links -Wl,--wrap=poll (Turok's Makefile.3ds does whenever the
+ * updater is compiled in; the flag is also what resolves __real_poll, so a host
+ * compiling this library MUST pass it — see the submodule README). No recursion:
+ * the wrap calls __real_poll, never poll. Integer ms only — this runs on the
+ * worker, so it stays R4/R11-clean by construction (no float, no runtime divide). */
+extern "C" int __real_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms);
+extern "C" int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout_ms)
+{
+    if (nfds == 0 && timeout_ms > 0) {          /* curl's no-socket sleep */
+        svcSleepThread((s64)timeout_ms * 1000 * 1000);
+        return 0;
+    }
+    if (nfds == 0 || timeout_ms == 0) return __real_poll(fds, nfds, timeout_ms);
+    const u64 start = osGetTime();
+    for (;;) {
+        const int ready = __real_poll(fds, nfds, 0);
+        if (ready != 0) return ready;          /* >0 ready, <0 error: hand it straight back */
+        u64 now = osGetTime();
+        const u64 waited = now > start ? now - start : 0;
+        if (timeout_ms > 0 && waited >= (u64)timeout_ms) return 0;
+        u64 step = waited < 5 ? 1 : (waited < 50 ? 5 : 20);
+        if (timeout_ms > 0 && step > (u64)timeout_ms - waited) step = (u64)timeout_ms - waited;
+        if (step == 0) return 0;
+        svcSleepThread((s64)step * 1000 * 1000);
+    }
+}
+#endif /* __3DS__ */
 
 /* ---- public API (updater.h) -------------------------------------------- */
 

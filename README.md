@@ -71,10 +71,13 @@ when you reach `ReadyToRelaunch` call `updater_relaunch()`. Call
 `updater_shutdown()` during your normal teardown, before you shut networking down.
 
 **Release it early: it is not free while it sits there.** From `updater_init()`
-until `updater_shutdown()`, the library holds a 4 MiB `socInit` buffer
-(memaligned from the main heap) and a 128 KiB worker stack. On a CIA in 64 MB
-mode that 4.4 MB was enough to run a game out of main heap mid-level (MDK 1.0.3).
-Call `updater_shutdown()` as soon as the check settles (`UpToDate`, `Failed`,
+until `updater_shutdown()`, the library holds a 1 MiB `socInit` buffer
+(memaligned from the main heap) and a 128 KiB worker stack. It used to be
+4 MiB — that 4.4 MB was enough to run a game out of main heap mid-level on a
+CIA in 64 MB mode (MDK 1.0.3) — and 1 MiB is the size 3dsDL ships with: the
+48K/48K socket buffers (below) are what actually buys the throughput, and the
+rest of the reservation only ever held queued TCP window. Call
+`updater_shutdown()` as soon as the check settles (`UpToDate`, `Failed`,
 `Cancelled`) and before any heavy load, not only at exit. While an accepted
 update is downloading, installing, or waiting at `ReadyToRelaunch`, keep the
 game's "start" inputs locked, and handle the relaunch press before any early
@@ -89,26 +92,29 @@ runtime by the `key=value` config file at `cfg_path`, so a shipped title can be
 retargeted without a rebuild. Unknown keys are ignored, so a newer config never
 breaks an older build. Checking is **opt-in**: `checked=0` by default.
 
-`connections=1..4` (default **2**) sets how many parallel HTTP range
+`connections=1..4` (default **4**) sets how many parallel HTTP range
 connections download the CIA at once, each writing its own byte range into the
 temp file through one SD writer thread. `1` keeps the legacy single-stream
 path; unknown sizes and artifacts under 1 MiB always use the single stream.
 A server that ignores `Range` is detected before any body byte lands and the
-download falls back to the single stream on that route. The default is 2 for
-Old 3DS main-heap headroom; 4 is the tested ceiling and what the host test
-uses.
+download falls back to the single stream on that route. The default is 4 —
+the 3dsDL shape — and the pool budget below is sized so 4 connections fit
+with the whole heap beyond it left for the TLS sessions; the part-shed retry
+(next paragraph) is the safety net if a fourth session cannot be afforded on
+a given heap.
 
 The writer pool is **one buffer per connection (connections buffers) taken
-from a FIXED conservative budget** (`DL_POOL_BUDGET`, 96 KiB): the pool AND
-every connection's curl receive buffer (capped at min(8 KiB, buffer size))
-must fit inside it, and the whole rest of the heap is left for the mbedTLS
+from a FIXED budget** (`DL_POOL_BUDGET`, 1536 KiB): the pool AND every
+connection's curl receive buffer (capped at `DL_CURL_BUF_MAX`, 128 KiB) must
+fit inside it, and the whole rest of the heap is left for the mbedTLS
 sessions — roughly 150-250 KiB each. The size for a part count is the largest
 of {256K, 128K, 64K, 32K, 16K} whose whole shape fits the budget and whose
 malloc succeeds; the plan is a fixed function of the part count, deliberately
 independent of the heap (`mallinfo()` undercounts never-sbrk'd heap and says
 nothing about contiguity — an earlier reserve scheme built on it rejected the
-very shapes that work on the appliance). On the appliance this picks
-2 x 32 KiB at connections=2 and 4 x 16 KiB at connections=4. Only when no
+very shapes that work on the appliance). At the current budget this picks
+2 x 256 KiB at connections=2 and 4 x 256 KiB at connections=4 (exactly the
+budget — the 3dsDL FileBufferSize/CurlBufferSize shape). Only when no
 buffer size fits or allocates at a part count does the ladder shed a
 connection, and only when nothing fits at all does the download fall back to
 the single stream. The chosen shape is logged once per attempt
@@ -125,12 +131,40 @@ fails with a **resource/TLS-init curl code at zero bytes** (rc 27/35/77/2 on
 a part that never received a byte), the library tears the attempt down
 completely and **retries the same route with one fewer part**, down to the
 2-part floor — each shed connection hands its mbedTLS session's heap back to
-the sessions that remain. The retry re-downloads from scratch (the temp file
-is removed and rewritten whole) and published progress never moves backwards,
+the sessions that remain — and the shed ladder matters more now that the plan
+is 1536 KiB instead of 96: those buffers come out of the same heap the fourth
+TLS session needs. The retry re-downloads from scratch (the temp file is
+removed and rewritten whole) and published progress never moves backwards,
 so the player's percent only climbs. A parts=2 failure, or any failure that
 is not resource-class-at-zero-bytes (a mid-body network error, a server that
 ignores `Range`), falls back exactly as before: same-route single stream,
 then the next route.
+
+## 3DS host requirements (linker and services)
+
+- **Link with `-Wl,--wrap=poll` whenever this library is compiled in.** The
+  library defines `__wrap_poll` (3dsDL's `socket_wait.cpp` idea): libctru's
+  `poll()` sleeps INSIDE the soc service, so a curl `multi_wait` parks the soc
+  worker for the whole timeout; the wrap asks the service with `poll(0)` and
+  sleeps on the calling thread instead — 1 ms steps for the first 5 ms of a
+  wait, 5 ms to 50 ms, 20 ms after. The flag is also what resolves
+  `__real_poll`: without it the link FAILS, it does not silently degrade.
+  (Turok's `Makefile.3ds` passes it whenever the updater object is in the
+  link.)
+- **`sslcInit(0)` entropy.** The library calls `sslcInit(0)` in `updater_init()`
+  and `sslcExit()` in `updater_shutdown()`; without the sslc service
+  mbedTLS's RNG has no kernel entropy source and the handshake runs on weak
+  seeding. libctru refcounts both calls (verified in `libctru.a`: the service
+  is initialized only on the 0->1 transition), so a host that also uses sslc
+  is unaffected either way.
+- **Shared DNS + TLS session cache.** The multi download hangs every easy
+  handle off one `CURLSH` sharing `CURL_LOCK_DATA_DNS` and
+  `CURL_LOCK_DATA_SSL_SESSION` (with `LightLock`-backed curl lock callbacks),
+  so N connections pay one DNS lookup and — after the first full handshake —
+  session-resume the rest. This is internal to the library; the host needs no
+  setup beyond the two points above.
+- The 1 MiB `socInit` buffer and the 48K/48K `SO_RCVBUF`/`SO_SNDBUF` sockopt
+  (the FBI PR #4 lesson) are set by the library itself in `updater_init()`.
 
 ## Behaviour worth knowing
 
