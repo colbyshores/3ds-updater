@@ -27,15 +27,7 @@
  *     show anything unless an update was actually found. Only a failure after
  *     the player already said "yes" is worth surfacing.
  *   - No call here may block the caller on the network. init/shutdown/start_*
- *     return immediately; the work happens on the worker. The download itself
- *     runs as up to four concurrent HTTP Range streams (one worker thread per
- *     range, joined before this library returns from the install), and falls
- *     back to a single stream when the server does not serve ranges. The byte
- *     count reported by updater_get_progress is the aggregate across those
- *     streams. See src/updater_download.h.
- *   - Nothing is installed that did not verify: the size and every checksum the
- *     source published are checked after the last byte arrives, and a mismatch
- *     is UPDATER_ERR_INTEGRITY with the temp file removed.
+ *     return immediately; the work happens on the worker.
  */
 
 #include <stdint.h>
@@ -77,23 +69,10 @@ enum UpdaterError : int32_t {
     UPDATER_ERR_SHORT_READ,   /* download ended early */
     UPDATER_ERR_INSTALL,      /* CIA install/commit failed */
     UPDATER_ERR_CANCELLED,    /* player cancelled */
-    /* Appended (never inserted): published values are stable for hosts that
-     * stored them. The download completed and was written to disk, but it is not
-     * the artifact that was published -- the size, the CRC32 or the SHA-256
-     * disagreed. Nothing is installed on this: a corrupt download must never
-     * reach the title that is running. */
-    UPDATER_ERR_INTEGRITY,
 };
 
 /* Snapshot of the check result. Copied out by updater_get_result so the caller
- * owns the memory; the worker never keeps a pointer into it.
- *
- * The two checksum fields are what the download is verified against before
- * anything is installed: archive.org publishes crc32 per file, GitHub publishes
- * a sha256 digest per release asset. If a source publishes neither, the download
- * is still checked against the published size and the log says only the size was
- * verified. New fields are appended, never inserted, so the layout a host was
- * compiled against keeps its meaning. */
+ * owns the memory; the worker never keeps a pointer into it. */
 struct UpdaterResult {
     UpdaterSource source;     /* which source produced the accepted artifact */
     UpdaterStatus status;     /* status snapshot at copy time */
@@ -106,11 +85,6 @@ struct UpdaterResult {
     int32_t  remote[3];       /* remote version triple (0,0,0 when source has no tag) */
     int32_t  error;           /* last error code (0 = none); see UpdaterError */
     char     error_text[64];  /* short human-readable failure reason ("" if none) */
-    /* Appended at the very end, never inserted, per the rule above: a host
-     * compiled against the older layout keeps every field it already read at the
-     * same offset. GitHub release-asset digest, normalized lowercase hex; "" when
-     * the accepted source published none. */
-    char     sha256[65];
 };
 
 /* ---- lifecycle ---------------------------------------------------------- */
@@ -156,9 +130,7 @@ void updater_cancel(void);
 void updater_relaunch(void);
 
 /* Download progress in bytes; total is 0 until the size is known. Either may
- * be NULL. Safe to call from the main thread while a download runs: the count is
- * the aggregate of the parallel streams, read atomically, and it only grows
- * within one attempt. */
+ * be NULL. */
 void updater_get_progress(uint64_t *bytes_done, uint64_t *bytes_total);
 
 /* ---- configuration ------------------------------------------------------ */

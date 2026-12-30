@@ -13,11 +13,6 @@ no version macros of its own. Everything host-specific is supplied at init.
 - Checks a **primary** source, then a **fallback**, for a newer version.
 - Streams the downloaded CIA straight into the install handle in bounded chunks,
   so a several-hundred-megabyte title never has to be buffered in RAM.
-- Downloads the CIA as up to four concurrent HTTP Range streams when the host
-  serves ranges, and verifies the reassembled file against the published size and
-  every checksum the source offered (archive.org CRC32, GitHub SHA-256) before
-  anything is installed. A disagreement is `UPDATER_ERR_INTEGRITY` and the temp
-  file is removed; nothing that did not verify is ever installed.
 - Installs in place over the running title with FBI's recipe
   (`AM_StartCiaInstall` after preparing the SD title database,
   512 KiB chunks, `AM_FinishCiaInstall`), after an
@@ -25,11 +20,9 @@ no version macros of its own. Everything host-specific is supplied at init.
   leaving a pending title behind if anything fails.
 - Relaunches by setting APT's chainloader to the title itself: the
   game then quits normally and the freshly installed build starts.
-- Runs **all** network, SD and install work off the frame loop on one updater
-  worker thread. While a download is in flight that worker acts as a coordinator
-  and spawns up to four short-lived download workers (one per concurrent HTTP
-  Range stream), all joined before the install proceeds. The main thread only
-  reads a published status, so a slow or dead network cannot stall a frame.
+- Runs **all** network, SD and install work on one worker thread. The main
+  thread only reads a published status, so a slow or dead network cannot stall a
+  frame.
 
 ## Requirements
 
@@ -78,10 +71,13 @@ when you reach `ReadyToRelaunch` call `updater_relaunch()`. Call
 `updater_shutdown()` during your normal teardown, before you shut networking down.
 
 **Release it early: it is not free while it sits there.** From `updater_init()`
-until `updater_shutdown()`, the library holds a 4 MiB `socInit` buffer
-(memaligned from the main heap) and a 128 KiB worker stack. On a CIA in 64 MB
-mode that 4.4 MB was enough to run a game out of main heap mid-level (MDK 1.0.3).
-Call `updater_shutdown()` as soon as the check settles (`UpToDate`, `Failed`,
+until `updater_shutdown()`, the library holds a 1 MiB `socInit` buffer
+(memaligned from the main heap) and a 128 KiB worker stack. It used to be
+4 MiB — that 4.4 MB was enough to run a game out of main heap mid-level on a
+CIA in 64 MB mode (MDK 1.0.3) — and 1 MiB is the size 3dsDL ships with: the
+48K/48K socket buffers (below) are what actually buys the throughput, and the
+rest of the reservation only ever held queued TCP window. Call
+`updater_shutdown()` as soon as the check settles (`UpToDate`, `Failed`,
 `Cancelled`) and before any heavy load, not only at exit. While an accepted
 update is downloading, installing, or waiting at `ReadyToRelaunch`, keep the
 game's "start" inputs locked, and handle the relaunch press before any early
@@ -96,69 +92,79 @@ runtime by the `key=value` config file at `cfg_path`, so a shipped title can be
 retargeted without a rebuild. Unknown keys are ignored, so a newer config never
 breaks an older build. Checking is **opt-in**: `checked=0` by default.
 
-## Downloading
+`connections=1..4` (default **4**) sets how many parallel HTTP range
+connections download the CIA at once, each writing its own byte range into the
+temp file through one SD writer thread. `1` keeps the legacy single-stream
+path; unknown sizes and artifacts under 1 MiB always use the single stream.
+A server that ignores `Range` is detected before any body byte lands and the
+download falls back to the single stream on that route. The default is 4 —
+the 3dsDL shape — and the pool budget below is sized so 4 connections fit
+with the whole heap beyond it left for the TLS sessions; the part-shed retry
+(next paragraph) is the safety net if a fourth session cannot be afforded on
+a given heap.
 
-The CIA is fetched by `src/updater_download.h`. When more than one stream is
-configured (the default), the updater first sends one `Range: 0-0` probe:
+The writer pool is **one buffer per connection (connections buffers) taken
+from a FIXED budget** (`DL_POOL_BUDGET`, 1536 KiB): the pool AND every
+connection's curl receive buffer (capped at `DL_CURL_BUF_MAX`, 128 KiB) must
+fit inside it, and the whole rest of the heap is left for the mbedTLS
+sessions — roughly 150-250 KiB each. The size for a part count is the largest
+of {256K, 128K, 64K, 32K, 16K} whose whole shape fits the budget and whose
+malloc succeeds; the plan is a fixed function of the part count, deliberately
+independent of the heap (`mallinfo()` undercounts never-sbrk'd heap and says
+nothing about contiguity — an earlier reserve scheme built on it rejected the
+very shapes that work on the appliance). At the current budget this picks
+2 x 256 KiB at connections=2 and 4 x 256 KiB at connections=4 (exactly the
+budget — the 3dsDL FileBufferSize/CurlBufferSize shape). Only when no
+buffer size fits or allocates at a part count does the ladder shed a
+connection, and only when nothing fits at all does the download fall back to
+the single stream. The chosen shape is logged once per attempt
+(`updater: multi buffers P x K KiB (parts=P) pool_bytes=<bytes>`) and carried
+on the route/stats lines as `buf=K`.
 
-- A `206` whose `Content-Range` is exactly `bytes 0-0/TOTAL` (and that returned
-  the one byte asked for) proves the route serves ranges and gives the size. The
-  file is split into that many contiguous ranges and downloaded by up to
-  `download_threads` worker threads at once, each with its own curl handle, part
-  file, staging buffer and progress slot.
-- A `200`, a `206` with a malformed or unexpected `Content-Range`, a `206` that
-  sent the wrong number of bytes, or a non-`200`/`206` status such as
-  `416`/`405`/`400` all mean the route will not do ranges. The route is then
-  fetched with exactly **one** plain GET — the same single-stream path used when
-  `download_threads=1`. A worker thread that cannot be created, or a temp path too
-  long to name a part file, also falls back to the single stream.
-- Only a probe that fails for **network or TLS** reasons is treated as a route
-  failure with no fallback, so a dead mirror is not hidden behind a slow one.
+Allocating the pool is not the same as affording TLS. The Old 3DS appliance
+(bench c2/c4, 2026-12-29/30) showed both failure faces: a pool sized off the
+heap left TLS nothing (`ssl_init failed` rc=35, CA read rc=77, send rc=27 —
+the attempt died after paying connect twice), and at connections=4 even the
+fixed 4 x 16 KiB plan allocated while the fourth TLS sessions OOMed at send
+(rc=27 `Failed sending HTTP request`, zero bytes). So when a multi attempt
+fails with a **resource/TLS-init curl code at zero bytes** (rc 27/35/77/2 on
+a part that never received a byte), the library tears the attempt down
+completely and **retries the same route with one fewer part**, down to the
+2-part floor — each shed connection hands its mbedTLS session's heap back to
+the sessions that remain — and the shed ladder matters more now that the plan
+is 1536 KiB instead of 96: those buffers come out of the same heap the fourth
+TLS session needs. The retry re-downloads from scratch (the temp file is
+removed and rewritten whole) and published progress never moves backwards,
+so the player's percent only climbs. A parts=2 failure, or any failure that
+is not resource-class-at-zero-bytes (a mid-body network error, a server that
+ignores `Range`), falls back exactly as before: same-route single stream,
+then the next route.
 
-The parts are copied into the temp file in order, each deleted as soon as it is
-copied and the copy digested as it goes, so peak SD use is the artifact plus about
-one part rather than twice the artifact. The free-space precheck accounts for that
-peak (about 1.25x the artifact) plus headroom.
+## 3DS host requirements (linker and services)
 
-**Config:** `download_threads` (default 4, range 1–4) is a `key=value` line in
-`updater.cfg`; `1` is a plain single-stream download with no range probe at all,
-which makes a single-versus-parallel comparison a config edit instead of a
-rebuild.
-
-**Checksums:** after the last byte the size and every published checksum are
-checked — archive.org's per-file CRC32 and GitHub's release-asset SHA-256 digest
-(`sha256:<64 hex>`). CRC32 is computed with a table-driven standard zlib CRC-32
-(no zlib dependency); SHA-256 uses the mbedtls already linked for TLS. A source
-that publishes neither is still checked against the published size, and the log
-says only the size was verified. A published checksum that is present but not the
-exact shape that checksum is fails the install closed rather than silently
-verifying less.
-
-**Threads, stack and memory:** the coordinator creates the part threads and joins
-every one on every path (success, cancel, error, partial startup); none is detached
-and none outlives the call. Each part's file, staging buffer, curl handle and
-progress slot belong to exactly one thread. The only shared state is the
-cancel/abort flags and the progress counters, accessed through atomic helpers.
-Each worker's first statement is `updater_host_thread_init()` (FPSCR is
-per-thread). Memory while downloading is one 128 KiB stack plus one 64 KiB heap
-staging buffer per active stream, on top of the curl/mbedtls handshake state and
-the host's 4 MiB socket arena — a host with a tight main heap should lower
-`download_threads` rather than discover the limit mid-download.
-
-**Cancellation:** `updater_cancel()` aborts every in-flight stream within about a
-second (a curl progress callback checks the cancel flag), including the parts no
-write callback sees. DNS lookups still cannot be interrupted (devkitPro's curl has
-no threaded resolver).
-
-**Route fallback:** the download always comes from the accepted source. The
-archive.org download URL is tried as a second route **only** when archive.org is
-the accepted source — a GitHub release never falls back to an archive.org
-artifact, because that would pair one source's version with another's bytes.
-
-The host still integrates by compiling exactly one file, `src/updater_3ds.cpp`;
-the engine is header-only (`src/updater_download.h`,
-`src/updater_download_policy.h`) and needs no extra translation unit or link
-dependency beyond libcurl and mbedtls.
+- **Link with `-Wl,--wrap=poll` whenever this library is compiled in.** The
+  library defines `__wrap_poll` (3dsDL's `socket_wait.cpp` idea): libctru's
+  `poll()` sleeps INSIDE the soc service, so a curl `multi_wait` parks the soc
+  worker for the whole timeout; the wrap asks the service with `poll(0)` and
+  sleeps on the calling thread instead — 1 ms steps for the first 5 ms of a
+  wait, 5 ms to 50 ms, 20 ms after. The flag is also what resolves
+  `__real_poll`: without it the link FAILS, it does not silently degrade.
+  (Turok's `Makefile.3ds` passes it whenever the updater object is in the
+  link.)
+- **`sslcInit(0)` entropy.** The library calls `sslcInit(0)` in `updater_init()`
+  and `sslcExit()` in `updater_shutdown()`; without the sslc service
+  mbedTLS's RNG has no kernel entropy source and the handshake runs on weak
+  seeding. libctru refcounts both calls (verified in `libctru.a`: the service
+  is initialized only on the 0->1 transition), so a host that also uses sslc
+  is unaffected either way.
+- **Shared DNS + TLS session cache.** The multi download hangs every easy
+  handle off one `CURLSH` sharing `CURL_LOCK_DATA_DNS` and
+  `CURL_LOCK_DATA_SSL_SESSION` (with `LightLock`-backed curl lock callbacks),
+  so N connections pay one DNS lookup and — after the first full handshake —
+  session-resume the rest. This is internal to the library; the host needs no
+  setup beyond the two points above.
+- The 1 MiB `socInit` buffer and the 48K/48K `SO_RCVBUF`/`SO_SNDBUF` sockopt
+  (the FBI PR #4 lesson) are set by the library itself in `updater_init()`.
 
 ## Behaviour worth knowing
 
