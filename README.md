@@ -98,25 +98,39 @@ download falls back to the single stream on that route. The default is 2 for
 Old 3DS main-heap headroom; 4 is the tested ceiling and what the host test
 uses.
 
-The writer pool is **one buffer per connection (connections buffers) of
-HEAP-AWARE ADAPTIVE size**: the library estimates the free main heap with
-`mallinfo().fordblks` before allocating, then tries 256 KiB first and steps
-down {256K, 128K, 64K, 32K, 16K}, keeping the requested connection count. A
-shape is only tried when the pool AND every connection's curl receive buffer
-fit while leaving a TLS reserve on the heap: 96 KiB base (curl handles +
-fragmentation slack) plus 128 KiB per connection (one mbedTLS session). This
-reserve is not optional — on the Old 3DS appliance (bench c2/c4, 2026-12-29)
-a pool that allocated 3 x 128 KiB at parts=2 left the heap unable to start
-any TLS session (`ssl_init failed`, CA-cert read `Memory allocation failed`),
-and the whole multi attempt failed after paying connect twice. Only when no
-buffer size fits or allocates at a part count does it shed a connection, and
-only when nothing fits at all does the download fall back to the single
-stream. Each connection's curl receive buffer is capped at
-min(8 KiB, buffer size) and counted in the same budget. On the appliance's
-typical ~450-600 KiB free heap this picks 2 parts at 32-64 KiB; a roomy New
-3DS heap keeps 4 x 256 KiB. The chosen shape is logged once per download
-(`updater: multi buffers P x K KiB (parts=P) heap_free=<bytes>
-reserve=<bytes>`) and carried on the route/stats lines as `buf=K`.
+The writer pool is **one buffer per connection (connections buffers) taken
+from a FIXED conservative budget** (`DL_POOL_BUDGET`, 96 KiB): the pool AND
+every connection's curl receive buffer (capped at min(8 KiB, buffer size))
+must fit inside it, and the whole rest of the heap is left for the mbedTLS
+sessions — roughly 150-250 KiB each. The size for a part count is the largest
+of {256K, 128K, 64K, 32K, 16K} whose whole shape fits the budget and whose
+malloc succeeds; the plan is a fixed function of the part count, deliberately
+independent of the heap (`mallinfo()` undercounts never-sbrk'd heap and says
+nothing about contiguity — an earlier reserve scheme built on it rejected the
+very shapes that work on the appliance). On the appliance this picks
+2 x 32 KiB at connections=2 and 4 x 16 KiB at connections=4. Only when no
+buffer size fits or allocates at a part count does the ladder shed a
+connection, and only when nothing fits at all does the download fall back to
+the single stream. The chosen shape is logged once per attempt
+(`updater: multi buffers P x K KiB (parts=P) pool_bytes=<bytes>`) and carried
+on the route/stats lines as `buf=K`.
+
+Allocating the pool is not the same as affording TLS. The Old 3DS appliance
+(bench c2/c4, 2026-12-29/30) showed both failure faces: a pool sized off the
+heap left TLS nothing (`ssl_init failed` rc=35, CA read rc=77, send rc=27 —
+the attempt died after paying connect twice), and at connections=4 even the
+fixed 4 x 16 KiB plan allocated while the fourth TLS sessions OOMed at send
+(rc=27 `Failed sending HTTP request`, zero bytes). So when a multi attempt
+fails with a **resource/TLS-init curl code at zero bytes** (rc 27/35/77/2 on
+a part that never received a byte), the library tears the attempt down
+completely and **retries the same route with one fewer part**, down to the
+2-part floor — each shed connection hands its mbedTLS session's heap back to
+the sessions that remain. The retry re-downloads from scratch (the temp file
+is removed and rewritten whole) and published progress never moves backwards,
+so the player's percent only climbs. A parts=2 failure, or any failure that
+is not resource-class-at-zero-bytes (a mid-body network error, a server that
+ignores `Range`), falls back exactly as before: same-route single stream,
+then the next route.
 
 ## Behaviour worth knowing
 

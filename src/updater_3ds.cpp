@@ -414,7 +414,13 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  *   appliance this picks 2 parts x 32 KiB (80 KiB of budget) at connections=2
  *   and 4 parts x 16 KiB (96 KiB) at connections=4; whether two and four
  *   mbedTLS sessions then fit in what the heap has left is the open hardware
- *   question this budget is sized for.
+ *   question this budget is sized for. The appliance ANSWERED on 2026-12-30: at connections=2 two
+ *   mbedTLS sessions fit (bench c2: 2 x 32 KiB, http=206, byte-exact, ~99 kbps); at connections=4
+ *   they did not (bench c4: the 4 x 16 KiB pool allocated, parts 0/1 downloaded, parts 2/3 died at
+ *   SEND with rc=27 "Failed sending HTTP request" got=0 - curl out of memory for the TLS record
+ *   buffers). So a multi attempt that fails that way now SHEDS a part and retries the SAME route
+ *   (see download_multi): each shed connection hands its mbedTLS session's heap back to the
+ *   sessions that remain, down to the 2-part floor, and only then falls back to the single stream.
  *
  * RANGE SAFETY: a part's header callback aborts the transfer unless the FINAL
  * response (after any redirects) is 206 with a Content-Range total matching
@@ -427,9 +433,11 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  * cannot always give 3 x 256 KiB, and a fixed 256 KiB pool degraded every connection on the
  * appliance). download_multi tries the REQUESTED part count at every size that fits the heap
  * budget before shedding a part, so the part count survives and the buffers shrink
- * first. The 16 KiB floor is deliberate: the writer does one FSFILE_Write per buffer, and
- * below 16 KiB the per-write and 2 ms-poll overhead starts to eat the SD-overlap win multi
- * exists for. */
+ * first. A part is ALSO shed (whole attempt retried on the same route) when the attempt fails
+ * with a resource/TLS-init curl code at zero bytes - the Old 3DS c4 outcome where four TLS
+ * sessions did not fit the heap; see download_multi. The 16 KiB floor is deliberate: the
+ * writer does one FSFILE_Write per buffer, and below 16 KiB the per-write and 2 ms-poll
+ * overhead starts to eat the SD-overlap win multi exists for. */
 constexpr size_t DL_BUF_SIZES[] = { 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024, 16 * 1024 };
 constexpr int    DL_BUF_SIZES_N = (int)(sizeof DL_BUF_SIZES / sizeof DL_BUF_SIZES[0]);
 constexpr size_t DL_BUF_MAX     = DL_BUF_SIZES[0];   /* tried first: New 3DS / roomy heap keeps 256 KiB */
@@ -466,13 +474,25 @@ extern "C" int updater_ht_is_buf_size(int sz)
 static volatile int g_ht_chosen_buf_kb = 0, g_ht_chosen_parts = 0;
 extern "C" int updater_ht_chosen_buf_kb(void) { return g_ht_chosen_buf_kb; }
 extern "C" int updater_ht_chosen_parts(void) { return g_ht_chosen_parts; }
+/* Simulate the Old 3DS hardware bench c4 failure (2026-12-30): in an attempt run with MORE parts
+ * than n, every part at index >= n fails exactly like the hardware's extra TLS sessions did -
+ * CURLE_OUT_OF_MEMORY on send ("Failed sending HTTP request"), zero bytes - without touching the
+ * network, and the parts below it complete normally. The attempt must then shed a part and retry
+ * the same route; at n parts the hook is inert and the attempt runs for real. n=0 (default)
+ * disables the hook entirely. */
+static volatile int g_ht_multi_oom_above_parts = 0;
+extern "C" void updater_ht_set_multi_oom_above_parts(int n) { g_ht_multi_oom_above_parts = n; }
 #endif
 constexpr int    DL_MAX_PARTS = 4;               /* cfg clamps connections to this */
 constexpr int    DL_MIN_MULTI = 1024 * 1024;     /* never split smaller than 1 MiB */
 constexpr u32    WRITER_STACK_SIZE = 64 * 1024;  /* FS call + one log line; no TLS */
 constexpr int    DL_POLL_MS   = 2;               /* both wait polls */
 
-enum MultiResult { MULTI_NA = 0, MULTI_OK, MULTI_FAILED, MULTI_RANGE_UNSUPPORTED, MULTI_CANCELLED };
+enum MultiResult { MULTI_NA = 0, MULTI_OK, MULTI_FAILED, MULTI_RANGE_UNSUPPORTED, MULTI_CANCELLED,
+                   /* INTERNAL to the shed loop: download_multi_attempt reports a resource/TLS-init
+                    * failure worth one more attempt with one fewer part; download_multi consumes it
+                    * and never returns it to the route loop. */
+                   MULTI_SHED };
 
 struct DlBuf {
     char         *data;
@@ -769,6 +789,8 @@ class Updater {
     bool fetch(const char *url, ManifestBuf *out, int *http_code);
     MultiResult download_multi(const char *url, u64 size, RouteTiming &t,
                                CURLcode *out_rc, long *out_http);
+    MultiResult download_multi_attempt(int try_parts, const char *url, u64 size, RouteTiming &t,
+                                       CURLcode *out_rc, long *out_http, int *out_used_parts);
     bool select_update_candidate(UpdaterResult *res);   /* the failover policy */
     void record_installed_artifact(u64 size, u64 mtime);
     bool write_ca_bundle();
@@ -1282,17 +1304,54 @@ Result open_sd_file_handle(const char *path, u32 flags, Handle *out)
 }
 
 /* ---- the multi-connection receiver (worker thread) ---------------------- *
- * N range parts on one curl_multi + the SD writer thread. Returns MULTI_NA
- * when resources are unavailable (caller: single stream, same route),
- * MULTI_RANGE_UNSUPPORTED when the server refused to honour ranges (caller:
- * single stream, same route), MULTI_CANCELLED on cancel/exit, MULTI_FAILED
- * for everything else (caller: next route). Always joins the writer and frees
- * the pool before returning. */
+ * N range parts on one curl_multi + the SD writer thread. download_multi is the SHED loop: it
+ * runs download_multi_attempt at the requested part count, and when an attempt fails the way an
+ * over-subscribed heap fails on the Old 3DS - a part died with a resource/TLS-init curl code
+ * BEFORE producing a single byte (bench c4 2026-12-30: rc=27 "Failed sending HTTP request"
+ * got=0 on the parts past the two the heap could give a TLS session) - it tears that attempt
+ * down completely and retries the SAME route with one fewer part, down to the 2-part floor.
+ * Each shed hands one mbedTLS session's heap back to the sessions that remain. The loop is
+ * bounded: at most one attempt per part count, requested down to 2; a parts=2 failure, or any
+ * failure that is not resource-class-at-zero-bytes, returns MULTI_FAILED like before.
+ * Returns MULTI_NA when resources are unavailable (caller: single stream, same route),
+ * MULTI_RANGE_UNSUPPORTED when the server refused to honour ranges (caller: single stream, same
+ * route), MULTI_CANCELLED on cancel/exit, MULTI_FAILED for everything else (caller: next
+ * route). Every attempt joins its writer and frees its pool before returning; a shed attempt
+ * also removes the temp file (the retry rewrites every byte from scratch) and published
+ * progress never moves backwards (publish keeps the max), so a shed mid-download cannot make
+ * the player's percent go down. */
 MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
                                     CURLcode *out_rc, long *out_http)
 {
     *out_rc = CURLE_OK; *out_http = 0;
-    int nparts = cfg_.connections;
+    int try_parts = cfg_.connections;
+    if (try_parts > DL_MAX_PARTS) try_parts = DL_MAX_PARTS;
+    for (;;) {
+        int used_parts = 0;
+        const MultiResult r = download_multi_attempt(try_parts, url, size, t, out_rc, out_http,
+                                                     &used_parts);
+        if (r != MULTI_SHED) return r;   /* the shed condition guarantees used_parts >= 3 here */
+        /* The attempt proved this route DOES serve ranges (its good parts got 206) but the heap
+         * could not give every connection a TLS session: retry the same route with one fewer
+         * part. out_rc carries the first bad part's real curl code, so the line says what
+         * actually failed (bench c4: rc=27). */
+        char b[128];
+        snprintf(b, sizeof b, "updater: multi failed rc=%d on parts=%d, retrying with parts=%d\n",
+                 (int)*out_rc, used_parts, used_parts - 1);
+        updater_host_log(b);
+        try_parts = used_parts - 1;
+    }
+}
+
+/* One multi attempt at (at most) try_parts: pool, writer, curl_multi, validation, full cleanup.
+ * *out_used_parts reports the part count actually run (the pool ladder may already have shed
+ * below try_parts on malloc failure); it is set only when the attempt returns MULTI_SHED. */
+MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 size, RouteTiming &t,
+                                            CURLcode *out_rc, long *out_http, int *out_used_parts)
+{
+    *out_rc = CURLE_OK; *out_http = 0;
+    if (out_used_parts) *out_used_parts = 0;
+    int nparts = try_parts;
     if (nparts > DL_MAX_PARTS) nparts = DL_MAX_PARTS;
     int pool_buf_kb = 0;   /* the ladder's choice, kept after free_pool() zeroes w.buf_size */
 
@@ -1448,6 +1507,19 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
         q.start = start;
         q.len = base + (u64)(i < (int)rem ? 1 : 0);
         start += q.len;
+#ifdef TUROK_UPDATER_HOSTTEST
+        if (g_ht_multi_oom_above_parts > 0 && nparts > g_ht_multi_oom_above_parts &&
+            i >= g_ht_multi_oom_above_parts) {
+            /* Hardware simulation (updater_ht_set_multi_oom_above_parts): this connection's
+             * TLS/send path OOMed before a single byte arrived - exactly the bench c4 failure
+             * (rc=27, got=0, "Failed sending HTTP request"). The part never enters the multi;
+             * the validation loop below sees it as a bad part and the attempt sheds. */
+            q.done = true;
+            q.rc = CURLE_OUT_OF_MEMORY;
+            snprintf(q.errbuf, sizeof q.errbuf, "Failed sending HTTP request");
+            continue;
+        }
+#endif
         q.easy = curl_easy_init();
         if (!q.easy) { init_ok = false; break; }
         char range[64];
@@ -1537,6 +1609,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
     bool all_ok = !aborted && init_ok;
     bool range_unsupported = false;
     bool bad_reported = false;
+    bool resource_zero = false;   /* >=1 bad part died at zero bytes with a resource/TLS-init code */
     for (int i = 0; i < nparts; i++) {
         DlPart &q = part[i];
         if (q.range_bad) range_unsupported = true;
@@ -1544,6 +1617,18 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
                           q.content_range_ok && q.got == q.len;
         if (good) continue;
         all_ok = false;
+        /* Resource/TLS-init class (bench c4): the part died BEFORE a single byte arrived with a
+         * curl code that means the stack could not even start the transfer - out of memory (27,
+         * the hardware's "Failed sending HTTP request"), a TLS session that could not initialize
+         * (35 "mbedTLS: ssl_init failed"), a CA read that could not allocate (77 "PK - Memory
+         * allocation failed"), or a failed init inside perform (2). Fewer connections is the fix
+         * for exactly this class; a mid-body failure (PARTIAL_FILE, RECV_ERROR, timeouts) is not,
+         * and a part that never reported DONE has no real rc (its default IS CURLE_FAILED_INIT)
+         * and must not classify. */
+        if (q.done && q.got == 0 &&
+            (q.rc == CURLE_OUT_OF_MEMORY || q.rc == CURLE_SSL_CONNECT_ERROR ||
+             q.rc == CURLE_SSL_CACERT_BADFILE || q.rc == CURLE_FAILED_INIT))
+            resource_zero = true;
         char b[256];
         snprintf(b, sizeof b, "updater: multi part %d rc=%d http=%ld got=%llu/%llu err=%s\n",
                  i, (int)q.rc, q.http, (unsigned long long)q.got, (unsigned long long)q.len,
@@ -1581,9 +1666,11 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
         updater_host_log("updater: multi writer died after the parts validated; the tail never landed\n");
     }
 
-    for (int i = 0; i < added; i++) {
-        curl_multi_remove_handle(m, part[i].easy);
-    }
+    /* Guard on easy != nullptr as well as on `added`: the host-test simulation can leave a SUFFIX
+     * of parts never created (updater_ht_set_multi_oom_above_parts), and a part is in the multi
+     * exactly when it has an easy handle. */
+    for (int i = 0; i < added; i++)
+        if (part[i].easy) curl_multi_remove_handle(m, part[i].easy);
     curl_multi_cleanup(m);
     for (int i = 0; i < nparts; i++) {
         if (part[i].easy) curl_easy_cleanup(part[i].easy);
@@ -1621,7 +1708,18 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
 
     if (cancel_requested || thread_exit) return MULTI_CANCELLED;
     if (range_unsupported)               return MULTI_RANGE_UNSUPPORTED;
-    if (!all_ok)                         return MULTI_FAILED;
+    if (!all_ok) {
+        /* Shed decision (see download_multi): a resource-class zero-byte failure with room to
+         * shed. Parts that already downloaded are simply re-downloaded by the retry - the temp
+         * is removed here (the writer is joined, so the card is idle) and the retry rewrites
+         * every byte; published progress keeps its max, so the player's percent only climbs. */
+        if (resource_zero && nparts > 2) {
+            if (out_used_parts) *out_used_parts = nparts;
+            remove(g_host.temp_cia_path);
+            return MULTI_SHED;
+        }
+        return MULTI_FAILED;
+    }
     *out_rc = CURLE_OK; *out_http = 206;
     return MULTI_OK;
 }
