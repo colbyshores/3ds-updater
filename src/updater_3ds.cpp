@@ -1588,7 +1588,7 @@ MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
 
     /* The request ended with bytes missing: ask again, or close the part and share out its range. */
     auto failed = [&](DlPart &q) {
-        char b[256];
+        char b[384];
         snprintf(b, sizeof b, "updater: multi part %d rc=%d http=%ld got=%llu/%llu err=%s\n",
                  (int)(&q - part), (int)q.rc, q.http, (unsigned long long)q.got, (unsigned long long)q.len,
                  q.errbuf[0] ? q.errbuf : "(none)");
