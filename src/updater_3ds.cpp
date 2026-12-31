@@ -44,6 +44,7 @@
 #include "3ds_updater/updater_ca.h"
 #include "3ds_updater/updater_host.h"
 #include "updater_policy.h"
+#include "updater_download_policy.h"
 
 namespace {
 
@@ -57,6 +58,11 @@ using updater_policy::ArchiveFacts;
 using updater_policy::ArchiveVerdict;
 using updater_policy::decide_archive;
 using updater_policy::archive_direct_url;
+using updater_dl_policy::crc32_begin;
+using updater_dl_policy::crc32_update;
+using updater_dl_policy::crc32_finish;
+using updater_dl_policy::crc32_of;
+using updater_dl_policy::parse_hex32;
 
 /* ---- configuration / endpoints ---------------------------------------- */
 
@@ -351,6 +357,7 @@ struct RouteTiming {
     int parts = 0;        /* multi: the number of range connections (0 = single stream) */
     int buf_kb = 0;       /* multi: the pool buffer size actually allocated, KiB (0 = single stream) */
     int w_calls = 0;      /* multi: FSFILE_Write calls */
+    int retries = 0;      /* multi: requests that failed and were asked again for their missing bytes */
     long long dns_ms = -1, conn_ms = -1, tls_ms = -1, ttfb_ms = -1, total_ms = -1;
     char ip[48] = "";     /* CURLINFO_PRIMARY_IP (an IPv6 literal fits) */
 };
@@ -442,9 +449,12 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  *    part's full buffer is written at its absolute offset from the receive
  *    callback. The installed title is untouched until the whole file is down
  *    (11.6's atomicity).
- *  - Each block's CRC-32 is kept, and the install compares it with what it reads
- *    back, so a damaged block is named in the log instead of only as AM's
- *    0xD8E0806A.
+ *  - A connection that fails loses nothing that landed: it asks again for the bytes
+ *    its range still misses while the others keep receiving. One that cannot be
+ *    opened (no heap for its TLS session, refused by the server) is closed, and
+ *    its range is shared out among the connections that work.
+ *  - Each block's CRC-32 is kept, and the install refuses a block that does not
+ *    read back as it was received.
  *
  * MEMORY (Old 3DS, the game keeps ~10 MiB of main heap; measured 2026-12-29,
  * reshaped 2026-12-30 to the 3dsDL downloader's numbers):
@@ -486,12 +496,9 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  *   byte-exact, ~99 kbps); at connections=4 they did not (bench c4: the pool
  *   allocated, parts 0/1 downloaded, parts 2/3 died at SEND with rc=27 "Failed
  *   sending HTTP request" got=0 - curl out of memory for the TLS record
- *   buffers). So a multi attempt that fails that way SHEDS a part and retries
- *   the SAME route (see download_multi): each shed connection hands its mbedTLS
- *   session's heap back to the sessions that remain, down to the 2-part floor,
- *   and only then falls back to the single stream. With the soc buffer at 1 MiB
- *   and the budget at 1536 KiB the four-session question is open again on
- *   hardware - the shed loop is the safety net while it is answered.
+ *   buffers). So a connection that fails that way is closed, which hands its
+ *   mbedTLS session's heap back, and the connections that did open take over its
+ *   range (see download_multi); nothing they received is thrown away.
  *
  * RANGE SAFETY: a part's header callback aborts the transfer unless the FINAL
  * response (after any redirects) is 206 with a Content-Range total matching
@@ -504,9 +511,7 @@ size_t file_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
  * could not always give the fixed 256 KiB pool, and every degraded connection cost the whole
  * multi win). download_multi tries the REQUESTED part count at every size that fits the pool
  * budget before shedding a part, so the part count survives and the buffers shrink
- * first. A part is ALSO shed (whole attempt retried on the same route) when the attempt fails
- * with a resource/TLS-init curl code at zero bytes - the Old 3DS c4 outcome where four TLS
- * sessions did not fit the heap; see download_multi. The 16 KiB floor is deliberate: the
+ * first. The 16 KiB floor is deliberate: the
  * writer does one FSFILE_Write per buffer, and below 16 KiB the per-write
  * overhead starts to eat the SD-overlap win multi exists for. */
 constexpr size_t DL_BUF_SIZES[] = { 256 * 1024, 128 * 1024, 64 * 1024, 32 * 1024, 16 * 1024 };
@@ -552,12 +557,10 @@ extern "C" int updater_ht_is_buf_size(int sz)
 static volatile int g_ht_chosen_buf_kb = 0, g_ht_chosen_parts = 0;
 extern "C" int updater_ht_chosen_buf_kb(void) { return g_ht_chosen_buf_kb; }
 extern "C" int updater_ht_chosen_parts(void) { return g_ht_chosen_parts; }
-/* Simulate the Old 3DS hardware bench c4 failure (2026-12-30): in an attempt run with MORE parts
- * than n, every part at index >= n fails exactly like the hardware's extra TLS sessions did -
- * CURLE_OUT_OF_MEMORY on send ("Failed sending HTTP request"), zero bytes - without touching the
- * network, and the parts below it complete normally. The attempt must then shed a part and retry
- * the same route; at n parts the hook is inert and the attempt runs for real. n=0 (default)
- * disables the hook entirely. */
+/* Simulate the Old 3DS hardware bench c4 failure (2026-12-30): every connection at index >= n
+ * fails exactly like the hardware's extra TLS sessions did - CURLE_OUT_OF_MEMORY on send ("Failed
+ * sending HTTP request"), zero bytes - without touching the network. n<0 fails all of them, n=0
+ * (default) disables the hook. */
 static volatile int g_ht_multi_oom_above_parts = 0;
 extern "C" void updater_ht_set_multi_oom_above_parts(int n) { g_ht_multi_oom_above_parts = n; }
 #endif
@@ -570,11 +573,10 @@ constexpr u64    DL_SPLIT_ALIGN = 256 * 1024;
 static_assert(DL_SPLIT_ALIGN % DL_BUF_MAX == 0 && (u64)DL_MIN_MULTI >= DL_SPLIT_ALIGN * DL_MAX_PARTS,
               "every part must be non-empty and start on a buffer boundary");
 
-enum MultiResult { MULTI_NA = 0, MULTI_OK, MULTI_FAILED, MULTI_RANGE_UNSUPPORTED, MULTI_CANCELLED,
-                   /* INTERNAL to the shed loop: download_multi_attempt reports a resource/TLS-init
-                    * failure worth one more attempt with one fewer part; download_multi consumes it
-                    * and never returns it to the route loop. */
-                   MULTI_SHED };
+/* A connection that gets no byte this many times in a row is closed; the waits between are 1, 2, 4 s. */
+constexpr int    DL_MAX_STRIKES = 4;
+
+enum MultiResult { MULTI_NA = 0, MULTI_OK, MULTI_FAILED, MULTI_RANGE_UNSUPPORTED, MULTI_CANCELLED };
 
 struct DlBuf {
     char         *data;
@@ -589,6 +591,8 @@ struct WriterCtx {
     Handle    h = 0;
     bool      have_h = false;
     u32      *crc = nullptr;             /* CRC-32 of each buf_size block as received; null = unchecked */
+    int       nblocks = 0;
+    size_t    crc_block = 0;             /* buf_size, kept after the pool is freed */
     u64       total_size = 0;
     bool      write_error = false;
     bool      close_error = false;       /* FSFILE_Close failed: the bytes may not be on the card */
@@ -599,8 +603,17 @@ struct WriterCtx {
     u64  close_ms = 0;
 };
 
+enum PartState { PART_IDLE = 0, PART_RUNNING, PART_WAITING, PART_CLOSED };
+
+struct DlRange { u64 start, len; };
+
+/* One connection and the range it is fetching. */
 struct DlPart {
     WriterCtx *w = nullptr;
+    PartState state = PART_IDLE;
+    int   strikes = 0;               /* failures in a row without a byte */
+    u64   retry_at = 0;              /* PART_WAITING: when to ask again (now_ms) */
+    u64   from = 0;                  /* `got` when the running request was made: it asked for the rest */
     const volatile bool *cancel = nullptr;
     const volatile bool *exit_flag = nullptr;
     CURL   *easy = nullptr;
@@ -611,8 +624,7 @@ struct DlPart {
     char *buf = nullptr;             /* current pool buffer, borrowed */
     int   buf_idx = -1;
     size_t buf_used = 0;
-    bool  done = false;
-    CURLcode rc = CURLE_FAILED_INIT;
+    CURLcode rc = CURLE_OK;
     long  http = 0;                  /* final response status (after redirects) */
     bool  content_range_ok = false;
     bool  range_bad = false;         /* server ignored or mis-specified the range */
@@ -624,22 +636,6 @@ Result open_sd_file_handle(const char *path, u32 flags, Handle *out);   /* defin
 
 /* One download runs at a time (the worker is serial). The install reads crc from it afterwards. */
 WriterCtx g_dl;
-
-/* CRC-32 (IEEE), for comparing the blocks received with the blocks read back for the install. */
-u32 crc32_block(const void *data, size_t n)
-{
-    static u32 table[256];
-    if (!table[1])
-        for (u32 i = 0; i < 256; i++) {
-            u32 c = i;
-            for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
-            table[i] = c;
-        }
-    const u8 *p = (const u8 *)data;
-    u32 c = 0xFFFFFFFFu;
-    while (n--) c = table[(c ^ *p++) & 0xFFu] ^ (c >> 8);
-    return ~c;
-}
 
 /* Open + pre-size the temp file. */
 void dl_open(WriterCtx *w)
@@ -694,7 +690,7 @@ bool dl_flush(WriterCtx *w, DlPart *p)
 {
     const u32 len = (u32)p->buf_used;
     const u64 offset = p->start + p->enqueued;
-    if (w->crc) w->crc[offset / w->buf_size] = crc32_block(p->buf, len);
+    if (w->crc) w->crc[offset / w->buf_size] = crc32_of(p->buf, len);
     u32 wrote = 0;
     const u64 wt = now_ms();
     const Result wr = FSFILE_Write(w->h, &wrote, offset, p->buf, len, 0);
@@ -720,13 +716,14 @@ size_t part_write_cb(char *ptr, size_t size, size_t nmemb, void *userp)
     if (*p->cancel || *p->exit_flag || p->w->write_error) return 0;
     /* The headers are fully validated before the body starts: a 206 without a strict Content-Range, or
      * more bytes than this part's range, cannot be placed at the agreed offset — refuse it outright. */
-    if (!p->content_range_ok || p->got + want > p->len) return 0;
+    if (!p->content_range_ok || p->got + want > p->len) { p->range_bad = true; return 0; }
     while (want > 0) {
         if (!p->buf && !dl_acquire(p->w, p)) return 0;
         const size_t bsz = p->w->buf_size;   /* adaptive: whatever the pool actually allocated */
         size_t room = bsz - p->buf_used;
         size_t take = want < room ? want : room;
         memcpy(p->buf + p->buf_used, ptr, take);
+        ptr += take;                         /* the rest of a chunk that crosses into the next buffer */
         p->buf_used += take;
         p->got += take;
         want -= take;
@@ -763,7 +760,7 @@ size_t part_header_cb(char *line, size_t size, size_t nmemb, void *userp)
          * follow the token exactly. */
         if (line[13] != ':') return n;
         /* Strict: the exact token "Content-Range:" + spaces + "bytes <start>-<end>/<total>",
-         * the span EXACTLY this part's and the total the artifact's, and nothing after the total but
+         * the span EXACTLY what this request asked for and the total the artifact's, and nothing after the total but
          * whitespace. A wrong unit, a suffix range, trailing garbage or an oversized line are
          * refusals — those bytes would land at an offset the server never agreed
          * to. Parse a NUL-terminated bounded copy: the callback line is not terminated and the
@@ -790,7 +787,7 @@ size_t part_header_cb(char *line, size_t size, size_t nmemb, void *userp)
                         const unsigned long long tot = strtoull(tbegin, &ep, 10);
                         if (ep != tbegin) {
                             while (*ep == ' ' || *ep == '\t' || *ep == '\r' || *ep == '\n') ep++;
-                            ok = *ep == '\0' && tot == p->total && s0 == p->start && e0 == p->start + p->len - 1;
+                            ok = *ep == '\0' && tot == p->total && s0 == p->start + p->from && e0 == p->start + p->len - 1;
                         }
                     }
                 }
@@ -821,6 +818,7 @@ class Updater {
     UpdaterStatus status() const { return status_; }
     void get_result(UpdaterResult *out);
     void start_install();
+    void follow_sleep();
     void cancel();
     void relaunch();
     void get_progress(u64 *done, u64 *total);
@@ -836,14 +834,14 @@ class Updater {
     bool fetch(const char *url, ManifestBuf *out, int *http_code);
     MultiResult download_multi(const char *url, u64 size, RouteTiming &t,
                                CURLcode *out_rc, long *out_http);
-    MultiResult download_multi_attempt(int try_parts, const char *url, u64 size, RouteTiming &t,
-                                       CURLcode *out_rc, long *out_http, int *out_used_parts);
     bool select_update_candidate(UpdaterResult *res);   /* the failover policy */
     void record_installed_artifact(u64 size, u64 mtime);
+    bool verify_temp(u64 size, const char *published, bool blocks, u32 *out_crc);
     bool write_ca_bundle();
     bool sd_has_room(u64 bytes);
 
     bool          initialized = false;
+    bool          sleep_held = false;   /* main thread: the lid may not put the console to sleep */
     bool          curl_ready = false;
     bool          soc_ready = false;
     bool          sslc_ready = false;
@@ -1016,6 +1014,7 @@ void Updater::shutdown()
         threadFree(thread);
         thread = nullptr;
     }
+    if (sleep_held) { sleep_held = false; aptSetSleepAllowed(true); }
     /* The worker is joined: it was the only user of the shared caches, so the
      * CURLSH goes away here (while curl is still globally initialized). */
     share_release();
@@ -1044,7 +1043,21 @@ void Updater::start_install()
 {
     if (!initialized || !thread) return;
     if (status_ != UpdaterStatus::UpdateAvailable) return;
+    if (!sleep_held && aptIsSleepAllowed()) {   /* a closed lid must not cut the download or AM's writes */
+        aptSetSleepAllowed(false);
+        sleep_held = true;
+    }
     install_requested = true;
+}
+
+/* Lets the console sleep again once the install has settled; the host polls the status every frame. */
+void Updater::follow_sleep()
+{
+    if (!sleep_held || install_requested) return;
+    const UpdaterStatus st = status_;
+    if (st == UpdaterStatus::UpdateAvailable || st == UpdaterStatus::Downloading || st == UpdaterStatus::Installing) return;
+    sleep_held = false;
+    aptSetSleepAllowed(true);
 }
 
 void Updater::cancel()
@@ -1390,54 +1403,20 @@ Result open_sd_file_handle(const char *path, u32 flags, Handle *out)
 }
 
 /* ---- the multi-connection receiver (worker thread) ---------------------- *
- * N range parts on one curl_multi. download_multi is the SHED loop: it
- * runs download_multi_attempt at the requested part count, and when an attempt fails the way an
- * over-subscribed heap fails on the Old 3DS - a part died with a resource/TLS-init curl code
- * BEFORE producing a single byte (bench c4 2026-12-30: rc=27 "Failed sending HTTP request"
- * got=0 on the parts past the two the heap could give a TLS session) - it tears that attempt
- * down completely and retries the SAME route with one fewer part, down to the 2-part floor.
- * Each shed hands one mbedTLS session's heap back to the sessions that remain. The loop is
- * bounded: at most one attempt per part count, requested down to 2; a parts=2 failure, or any
- * failure that is not resource-class-at-zero-bytes, returns MULTI_FAILED like before.
+ * N range parts on one curl_multi. A part whose request fails keeps what it has: after a drop in the
+ * middle of its range it asks at once for the rest, after a failure without a byte it waits 1, 2, 4 s.
+ * A part that cannot be opened (DL_MAX_STRIKES in a row, no memory, an HTTP refusal) is closed and the
+ * bytes it still owed are split evenly over the open parts, which fetch them when their own range is
+ * done. The other parts never stop. Only when no part is left does the download fail.
  * Returns MULTI_NA when resources are unavailable (caller: single stream, same route),
  * MULTI_RANGE_UNSUPPORTED when the server refused to honour ranges (caller: single stream, same
- * route), MULTI_CANCELLED on cancel/exit, MULTI_FAILED for everything else (caller: next
- * route). Every attempt closes the file and frees its pool before returning; a shed attempt
- * also removes the temp file (the retry rewrites every byte from scratch) and published
- * progress never moves backwards (publish keeps the max), so a shed mid-download cannot make
- * the player's percent go down. */
+ * route), MULTI_CANCELLED on cancel/exit, MULTI_FAILED for everything else (caller: single stream,
+ * then the next route). The file is closed and the pool freed on every return. */
 MultiResult Updater::download_multi(const char *url, u64 size, RouteTiming &t,
                                     CURLcode *out_rc, long *out_http)
 {
     *out_rc = CURLE_OK; *out_http = 0;
-    int try_parts = cfg_.connections;
-    if (try_parts > DL_MAX_PARTS) try_parts = DL_MAX_PARTS;
-    for (;;) {
-        int used_parts = 0;
-        const MultiResult r = download_multi_attempt(try_parts, url, size, t, out_rc, out_http,
-                                                     &used_parts);
-        if (r != MULTI_SHED) return r;   /* the shed condition guarantees used_parts >= 3 here */
-        /* The attempt proved this route DOES serve ranges (its good parts got 206) but the heap
-         * could not give every connection a TLS session: retry the same route with one fewer
-         * part. out_rc carries the first bad part's real curl code, so the line says what
-         * actually failed (bench c4: rc=27). */
-        char b[128];
-        snprintf(b, sizeof b, "updater: multi failed rc=%d on parts=%d, retrying with parts=%d\n",
-                 (int)*out_rc, used_parts, used_parts - 1);
-        updater_host_log(b);
-        try_parts = used_parts - 1;
-    }
-}
-
-/* One multi attempt at (at most) try_parts: pool, file, curl_multi, validation, full cleanup.
- * *out_used_parts reports the part count actually run (the pool ladder may already have shed
- * below try_parts on malloc failure); it is set only when the attempt returns MULTI_SHED. */
-MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 size, RouteTiming &t,
-                                            CURLcode *out_rc, long *out_http, int *out_used_parts)
-{
-    *out_rc = CURLE_OK; *out_http = 0;
-    if (out_used_parts) *out_used_parts = 0;
-    int nparts = try_parts;
+    int nparts = cfg_.connections;
     if (nparts > DL_MAX_PARTS) nparts = DL_MAX_PARTS;
     int pool_buf_kb = 0;   /* the ladder's choice, kept after free_pool() zeroes w.buf_size */
 
@@ -1456,7 +1435,7 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
 #endif
     w.total_size = 0;
     w.h = 0; w.have_h = false; w.write_error = false; w.close_error = false;
-    free(w.crc); w.crc = nullptr;
+    free(w.crc); w.crc = nullptr; w.nblocks = 0;
     w.written_done = 0; w.write_ms = 0; w.calls = 0;
     w.prealloc_ms = 0; w.close_ms = 0;
 
@@ -1528,7 +1507,9 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
     g_ht_chosen_buf_kb = (int)(w.buf_size / 1024); g_ht_chosen_parts = nparts;
 #endif
     w.total_size = size;
-    w.crc = (u32 *)calloc((size_t)((size + w.buf_size - 1) / w.buf_size), sizeof(u32));
+    w.crc_block = w.buf_size;
+    w.nblocks = (int)((size + w.buf_size - 1) / w.buf_size);
+    w.crc = (u32 *)calloc((size_t)w.nblocks, sizeof(u32));
     dl_open(&w);
     if (w.write_error) {   /* open or FSFILE_SetSize failed */
         free_pool();
@@ -1552,41 +1533,28 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
         LightLock_Unlock(&lock);
     };
 
-    /* Contiguous ranges of about the same length, each starting on DL_SPLIT_ALIGN. */
+    /* The ranges no part holds yet: first the whole file in nparts ranges of about the same length, later
+     * what closed parts still owed. Each starts on a buffer boundary. Three closed parts leave at most
+     * 3 + 2 + 1 ranges behind. */
+    DlRange todo[DL_MAX_PARTS + 6];
+    int ntodo = 0;
     u64 start = 0;
-    int added = 0;
     bool init_ok = true;
+    for (int i = 0; i < nparts; i++) {
+        u64 end = size;
+        if (i + 1 < nparts) { end = size / (u64)nparts * (u64)(i + 1); end -= end % DL_SPLIT_ALIGN; }
+        todo[ntodo++] = { start, end - start };
+        start = end;
+    }
     for (int i = 0; i < nparts && init_ok; i++) {
         DlPart &q = part[i];
         q.w = &w; q.cancel = &cancel_requested; q.exit_flag = &thread_exit;
         q.total = size;
-        q.start = start;
-        u64 end = size;
-        if (i + 1 < nparts) { end = size / (u64)nparts * (u64)(i + 1); end -= end % DL_SPLIT_ALIGN; }
-        q.len = end - start;
-        start += q.len;
-#ifdef TUROK_UPDATER_HOSTTEST
-        if (g_ht_multi_oom_above_parts > 0 && nparts > g_ht_multi_oom_above_parts &&
-            i >= g_ht_multi_oom_above_parts) {
-            /* Hardware simulation (updater_ht_set_multi_oom_above_parts): this connection's
-             * TLS/send path OOMed before a single byte arrived - exactly the bench c4 failure
-             * (rc=27, got=0, "Failed sending HTTP request"). The part never enters the multi;
-             * the validation loop below sees it as a bad part and the attempt sheds. */
-            q.done = true;
-            q.rc = CURLE_OUT_OF_MEMORY;
-            snprintf(q.errbuf, sizeof q.errbuf, "Failed sending HTTP request");
-            continue;
-        }
-#endif
         q.easy = curl_easy_init();
         if (!q.easy) { init_ok = false; break; }
-        char range[64];
-        snprintf(range, sizeof range, "%llu-%llu",
-                 (unsigned long long)q.start, (unsigned long long)(q.start + q.len - 1));
         q.headers = curl_slist_append(nullptr, g_host.user_agent_header);
         curl_easy_setopt(q.easy, CURLOPT_URL, url);
         curl_easy_setopt(q.easy, CURLOPT_HTTPHEADER, q.headers);
-        curl_easy_setopt(q.easy, CURLOPT_RANGE, range);
         curl_easy_setopt(q.easy, CURLOPT_SOCKOPTFUNCTION, updater_sockopt);
         /* Per-easy receive buffer: curl reads the socket into this before handing chunks to
          * part_write_cb, so in multi every connection holds one on the main heap ON TOP of the
@@ -1616,17 +1584,90 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
         curl_easy_setopt(q.easy, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(q.easy, CURLOPT_PRIVATE, (void *)&q);
         if (g_share) curl_easy_setopt(q.easy, CURLOPT_SHARE, g_share);
-        curl_multi_add_handle(m, q.easy);
-        added++;
     }
+
+    /* The request ended with bytes missing: ask again, or close the part and share out its range. */
+    auto failed = [&](DlPart &q) {
+        char b[256];
+        snprintf(b, sizeof b, "updater: multi part %d rc=%d http=%ld got=%llu/%llu err=%s\n",
+                 (int)(&q - part), (int)q.rc, q.http, (unsigned long long)q.got, (unsigned long long)q.len,
+                 q.errbuf[0] ? q.errbuf : "(none)");
+        updater_host_log(b);
+        *out_rc = q.rc; *out_http = q.http;
+        t.retries++;
+        if (q.got > q.from) q.strikes = 0;
+        else if ((q.http != 0 && q.http != 206) || q.rc == CURLE_OUT_OF_MEMORY || q.rc == CURLE_FAILED_INIT ||
+                 q.rc == CURLE_SSL_CACERT_BADFILE || q.rc == CURLE_PEER_FAILED_VERIFICATION)
+            q.strikes = DL_MAX_STRIKES;      /* asking again at once gets the same answer */
+        else q.strikes++;
+        if (q.strikes < DL_MAX_STRIKES) {
+            q.state = PART_WAITING;
+            q.retry_at = now_ms() + (q.strikes ? 500u << q.strikes : 0u);
+            return;
+        }
+        q.state = PART_CLOSED;
+        if (q.buf) { w.bufs[q.buf_idx].state = 0; q.buf = nullptr; q.buf_idx = -1; q.buf_used = 0; }
+        int open = 0;
+        for (int i = 0; i < nparts; i++) if (part[i].state != PART_CLOSED) open++;
+        snprintf(b, sizeof b, "updater: multi part %d closed, %d left\n", (int)(&q - part), open);
+        updater_host_log(b);
+        if (!open) return;
+        u64 at = q.start + q.enqueued, left = q.len - q.enqueued;   /* what is not on the card */
+        u64 share = left / (u64)open + DL_SPLIT_ALIGN - 1;
+        share -= share % DL_SPLIT_ALIGN;
+        if (share == 0) share = DL_SPLIT_ALIGN;
+        while (left > 0) {
+            const u64 len = left < share || ntodo + 1 == (int)(sizeof todo / sizeof todo[0]) ? left : share;
+            todo[ntodo++] = { at, len };
+            at += len; left -= len;
+        }
+    };
+
+    /* Ask for the bytes the part's range still misses. */
+    auto request = [&](DlPart &q) {
+        q.state = PART_RUNNING;
+        q.from = q.got;
+        q.content_range_ok = false;
+        q.http = 0;
+        q.errbuf[0] = '\0';
+        char range[64];
+        snprintf(range, sizeof range, "%llu-%llu",
+                 (unsigned long long)(q.start + q.from), (unsigned long long)(q.start + q.len - 1));
+        curl_easy_setopt(q.easy, CURLOPT_RANGE, range);
+#ifdef TUROK_UPDATER_HOSTTEST
+        if (g_ht_multi_oom_above_parts != 0 && &q - part >= g_ht_multi_oom_above_parts) {
+            q.rc = CURLE_OUT_OF_MEMORY;
+            snprintf(q.errbuf, sizeof q.errbuf, "Failed sending HTTP request");
+            failed(q);
+            return;
+        }
+#endif
+        curl_multi_add_handle(m, q.easy);
+    };
 
     bool aborted = false;
     const u64 wall_t0 = now_ms();
     if (!init_ok) {
         aborted = true;   /* cleanup below; the result comes out via all_ok=false */
     } else {
-        int running = 0;
-        do {
+        for (;;) {
+            const u64 now = now_ms();
+            int open = 0, busy = 0;
+            for (int i = 0; i < nparts; i++) {
+                DlPart &q = part[i];
+                if (q.state == PART_IDLE && ntodo > 0) {
+                    q.start = todo[0].start; q.len = todo[0].len;
+                    memmove(todo, todo + 1, (size_t)--ntodo * sizeof todo[0]);
+                    q.got = q.enqueued = 0;
+                    q.strikes = 0;
+                    request(q);
+                } else if (q.state == PART_WAITING && now >= q.retry_at) request(q);
+                if (q.state != PART_CLOSED) open++;
+                if (q.state == PART_RUNNING || q.state == PART_WAITING) busy++;
+            }
+            if (open == 0 || (busy == 0 && ntodo == 0)) break;
+
+            int running = 0, ended = 0;
             curl_multi_perform(m, &running);
             struct CURLMsg *msg = nullptr;
             int mq = 0;
@@ -1636,7 +1677,7 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
                 curl_easy_getinfo(msg->easy_handle, CURLINFO_PRIVATE, &priv);
                 DlPart *q = (DlPart *)priv;
                 if (!q) continue;
-                q->done = true;
+                ended++;
                 q->rc = msg->data.result;
                 long code = 0;
                 curl_easy_getinfo(q->easy, CURLINFO_RESPONSE_CODE, &code);
@@ -1652,77 +1693,31 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
                 char *ip = nullptr;
                 if (curl_easy_getinfo(q->easy, CURLINFO_PRIMARY_IP, &ip) == CURLE_OK && ip && ip[0])
                     snprintf(q->ip, sizeof(q->ip), "%s", ip);
+                curl_multi_remove_handle(m, q->easy);   /* msg is gone after this */
+                q->state = PART_IDLE;
+                if (cancel_requested || thread_exit || w.write_error || q->range_bad) continue;   /* aborts below */
+                if (q->content_range_ok && q->got == q->len) {
+                    if (q->buf) dl_flush(&w, q);        /* only the end of the file leaves part of a buffer */
+                } else failed(*q);
             }
             publish(w.written_done);
             if (cancel_requested || thread_exit || w.write_error) { aborted = true; break; }
             for (int i = 0; i < nparts; i++)
                 if (part[i].range_bad) { aborted = true; break; }
             if (aborted) break;
+            if (ended) continue;                        /* an idle part may have a range to take */
             if (running) curl_multi_wait(m, nullptr, 0, 100, nullptr);
-        } while (running > 0);
+            else svcSleepThread(50ll * 1000 * 1000);    /* every part is waiting to ask again */
+        }
     }
 
-    /* Validate every part before believing a byte of it, and log each bad part with its REAL curl
-     * code, http status, byte count and curl's error text — the first bad part's failure is carried
-     * out for the summary line, so the fallback never reports a guessed rc=56/http=0. */
-    bool all_ok = !aborted && init_ok;
+    bool all_ok = !aborted && init_ok && w.written_done == size;
     bool range_unsupported = false;
-    bool bad_reported = false;
-    bool resource_zero = false;   /* >=1 bad part died at zero bytes with a resource/TLS-init code */
-    for (int i = 0; i < nparts; i++) {
-        DlPart &q = part[i];
-        if (q.range_bad) range_unsupported = true;
-        const bool good = q.done && q.rc == CURLE_OK && q.http == 206 &&
-                          q.content_range_ok && q.got == q.len;
-        if (good) continue;
-        all_ok = false;
-        /* Resource/TLS-init class (bench c4): the part died BEFORE a single byte arrived with a
-         * curl code that means the stack could not even start the transfer - out of memory (27,
-         * the hardware's "Failed sending HTTP request"), a TLS session that could not initialize
-         * (35 "mbedTLS: ssl_init failed"), a CA read that could not allocate (77 "PK - Memory
-         * allocation failed"), or a failed init inside perform (2). Fewer connections is the fix
-         * for exactly this class; a mid-body failure (PARTIAL_FILE, RECV_ERROR, timeouts) is not,
-         * and a part that never reported DONE has no real rc (its default IS CURLE_FAILED_INIT)
-         * and must not classify. */
-        if (q.done && q.got == 0 &&
-            (q.rc == CURLE_OUT_OF_MEMORY || q.rc == CURLE_SSL_CONNECT_ERROR ||
-             q.rc == CURLE_SSL_CACERT_BADFILE || q.rc == CURLE_FAILED_INIT))
-            resource_zero = true;
-        char b[256];
-        snprintf(b, sizeof b, "updater: multi part %d rc=%d http=%ld got=%llu/%llu err=%s\n",
-                 i, (int)q.rc, q.http, (unsigned long long)q.got, (unsigned long long)q.len,
-                 q.errbuf[0] ? q.errbuf : "(none)");
-        updater_host_log(b);
-        if (!bad_reported) {
-            *out_rc = q.done ? q.rc : CURLE_RECV_ERROR;
-            *out_http = q.http;
-            bad_reported = true;
-        }
-    }
-    if (all_ok) {
-        for (int i = 0; i < nparts; i++)
-            if (part[i].buf_used > 0 && !dl_flush(&w, &part[i])) break;
-        publish(w.written_done);
-        if (w.written_done != size) {
-            /* the final partial buffers never reached the card (write error mid-drain): carry a real
-             * code out, so a MULTI_FAILED is never reported as rc=0/http=0 to the route decision. */
-            all_ok = false;
-            if (!bad_reported) { *out_rc = CURLE_WRITE_ERROR; *out_http = 206; bad_reported = true; }
-        }
-    }
-    /* Late writer death the part audit cannot see: the loop aborted on write_error AFTER every part
-     * had already looked individually good (done + 206 + complete), so no part was bad, the drain
-     * never ran, and out_rc would leave as the initial CURLE_OK — a route failure reported as rc=0
-     * that the final classification would blame on TLS. Same honest code as the drain path. */
-    if (!all_ok && !bad_reported && w.write_error) {
-        *out_rc = CURLE_WRITE_ERROR; *out_http = 206; bad_reported = true;
-        updater_host_log("updater: multi writer died after the parts validated; the tail never landed\n");
-    }
+    for (int i = 0; i < nparts; i++) if (part[i].range_bad) range_unsupported = true;
+    if (!init_ok) *out_rc = CURLE_OUT_OF_MEMORY;
+    if (w.write_error) { *out_rc = CURLE_WRITE_ERROR; *out_http = 206; }
 
-    /* Guard on easy != nullptr as well as on `added`: the host-test simulation can leave a SUFFIX
-     * of parts never created (updater_ht_set_multi_oom_above_parts), and a part is in the multi
-     * exactly when it has an easy handle. */
-    for (int i = 0; i < added; i++)
+    for (int i = 0; i < nparts; i++)
         if (part[i].easy) curl_multi_remove_handle(m, part[i].easy);
     curl_multi_cleanup(m);
     for (int i = 0; i < nparts; i++) {
@@ -1735,7 +1730,7 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
     free_pool();
     if (w.close_error) {
         all_ok = false;
-        if (!bad_reported) { *out_rc = CURLE_WRITE_ERROR; *out_http = 206; bad_reported = true; }
+        *out_rc = CURLE_WRITE_ERROR; *out_http = 206;
     }
 
     /* Aggregated timing for the route line: worst phase across parts, first ip. */
@@ -1756,23 +1751,63 @@ MultiResult Updater::download_multi_attempt(int try_parts, const char *url, u64 
 
     if (cancel_requested || thread_exit) return MULTI_CANCELLED;
     if (range_unsupported)               return MULTI_RANGE_UNSUPPORTED;
-    if (!all_ok) {
-        /* Shed decision (see download_multi): a resource-class zero-byte failure with room to
-         * shed. Parts that already downloaded are simply re-downloaded by the retry - the temp
-         * is removed here (the file is closed) and the retry rewrites
-         * every byte; published progress keeps its max, so the player's percent only climbs. */
-        if (resource_zero && nparts > 2) {
-            if (out_used_parts) *out_used_parts = nparts;
-            remove(g_host.temp_cia_path);
-            return MULTI_SHED;
-        }
-        return MULTI_FAILED;
-    }
+    if (!all_ok)                         return MULTI_FAILED;
     *out_rc = CURLE_OK; *out_http = 206;
     return MULTI_OK;
 }
 
 /* ---- install pass ------------------------------------------------------ */
+
+/* Read the finished temp file back before AM sees any of it: its length, each block against what was
+ * received (blocks: a multi download), and the whole against the CRC-32 archive.org publishes. The log
+ * line tells a wrong download from an install AM refuses for another reason; on a mismatch the block
+ * CRCs follow, to be compared with the published file's. */
+bool Updater::verify_temp(u64 size, const char *published, bool blocks, u32 *out_crc)
+{
+    u8 *chunk = (u8 *)malloc(INSTALL_CHUNK);
+    FILE *f = fopen(g_host.temp_cia_path, "rb");
+    const u64 t0 = now_ms();
+    u64 at = 0;
+    u32 crc = crc32_begin();
+    int bad_blocks = 0;
+    char b[192];
+    while (chunk && f && !cancel_requested) {
+        const size_t n = fread(chunk, 1, INSTALL_CHUNK, f);
+        if (n == 0) break;
+        crc = crc32_update(crc, chunk, n);
+        for (size_t o = 0; blocks && g_dl.crc && o < n; o += g_dl.crc_block) {
+            const size_t bn = n - o < g_dl.crc_block ? n - o : g_dl.crc_block;
+            const u64 i = (at + o) / g_dl.crc_block;
+            if (i < (u64)g_dl.nblocks && crc32_of(chunk + o, bn) == g_dl.crc[i]) continue;
+            snprintf(b, sizeof b, "updater: SD block at %llu (%lu bytes) is not what was received\n",
+                     (unsigned long long)(at + o), (unsigned long)bn);
+            if (bad_blocks++ < 8) updater_host_log(b);
+        }
+        at += n;
+    }
+    if (f) fclose(f);
+    free(chunk);
+    if (cancel_requested) return false;
+    crc = crc32_finish(crc);
+    *out_crc = crc;
+    u32 want = 0;
+    const bool have = parse_hex32(published, &want);   /* only archive.org publishes one */
+    const bool ok = f && chunk && at == size && bad_blocks == 0 && (!have || crc == want);
+    snprintf(b, sizeof b, "updater: verify %s bytes=%llu/%llu crc32=%08lx published=%s bad_blocks=%d ms=%llu\n",
+             ok ? "ok" : "FAILED", (unsigned long long)at, (unsigned long long)size, (unsigned long)crc,
+             have ? published : "none", bad_blocks, (unsigned long long)ms_since(t0));
+    updater_host_log(b);
+    if (ok || !blocks || !g_dl.crc) return ok;
+    snprintf(b, sizeof b, "updater: CRC-32 of each %lu byte block as received:\n", (unsigned long)g_dl.crc_block);
+    updater_host_log(b);
+    for (int i = 0; i < g_dl.nblocks; i += 16) {
+        int n = snprintf(b, sizeof b, "updater: %4d", i);
+        for (int j = i; j < i + 16 && j < g_dl.nblocks; j++)
+            n += snprintf(b + n, sizeof b - (size_t)n, " %08lx", (unsigned long)g_dl.crc[j]);
+        updater_host_log(b);
+    }
+    return false;
+}
 
 void Updater::do_install()
 {
@@ -1831,13 +1866,13 @@ void Updater::do_install()
                 last_rc = CURLE_OK; last_code = 206;
                 char logbuf[320];
                 snprintf(logbuf, sizeof logbuf,
-                         "updater: route %d rc=0 http=206 bytes=%llu ms=%llu kbps=%llu wms=%llu open=%llu close=%llu dns=%lld conn=%lld tls=%lld ttfb=%lld ip=%s parts=%d wcalls=%d buf=%d\n",
+                         "updater: route %d rc=0 http=206 bytes=%llu ms=%llu kbps=%llu wms=%llu open=%llu close=%llu dns=%lld conn=%lld tls=%lld ttfb=%lld ip=%s parts=%d wcalls=%d buf=%d retries=%d\n",
                          attempt, (unsigned long long)written, (unsigned long long)mt.wall_ms,
                          (unsigned long long)kbps_of(written, mt.wall_ms),
                          (unsigned long long)mt.write_ms, (unsigned long long)mt.open_ms,
                          (unsigned long long)mt.close_ms,
                          mt.dns_ms, mt.conn_ms, mt.tls_ms, mt.ttfb_ms, mt.ip[0] ? mt.ip : "-",
-                         mt.parts, mt.w_calls, mt.buf_kb);
+                         mt.parts, mt.w_calls, mt.buf_kb, mt.retries);
                 updater_host_log(logbuf);
                 break;
             }
@@ -1998,6 +2033,18 @@ void Updater::do_install()
         return;
     }
 
+    u32 file_crc = 0;
+    if (!verify_temp(written, res.crc32, ok_t.parts >= 2, &file_crc)) {
+        remove(g_host.temp_cia_path);
+        if (cancel_requested) { status_ = UpdaterStatus::Cancelled; return; }
+        LightLock_Lock(&lock);
+        result_.error = UPDATER_ERR_SHORT_READ;
+        snprintf(result_.error_text, sizeof(result_.error_text), "download is damaged");
+        status_ = UpdaterStatus::Failed;
+        LightLock_Unlock(&lock);
+        return;
+    }
+
     /* Which title are we, and where does it live? Needed both for the required-
      * space query and for the in-place overwrite target. */
     u64 tid = running_title_id();
@@ -2079,29 +2126,24 @@ void Updater::do_install()
     const u64 inst_t0 = now_ms();
     u64 read_ms = 0, am_ms = 0;
     size_t n = 0;
-    /* Set only by a multi download that won; compares what arrived with what the card gives back. */
-    const u32 *crc = ok_t.parts >= 2 ? g_dl.crc : nullptr;
-    int bad_blocks = 0;
+    u32 crc = crc32_begin();
     while (io_ok) {
         const u64 rt = now_ms();
         n = fread(chunk, 1, INSTALL_CHUNK, tmp);
         read_ms += ms_since(rt);
         if (n == 0) break;
         if (cancel_requested) { io_ok = false; break; }
-        for (size_t o = 0; crc && o < n; o += (size_t)ok_t.buf_kb * 1024) {
-            const size_t bs = (size_t)ok_t.buf_kb * 1024;
-            const size_t bn = n - o < bs ? n - o : bs;
-            if (crc32_block(chunk + o, bn) == crc[(offset + o) / bs]) continue;
-            char b[128];
-            snprintf(b, sizeof(b), "updater: SD block at %llu (%lu bytes) is not what was downloaded\n",
-                     (unsigned long long)(offset + o), (unsigned long)bn);
-            if (bad_blocks++ < 8) updater_host_log(b);
+        crc = crc32_update(crc, chunk, n);
+        /* AM must not get the last chunk of anything but the verified file. */
+        if (offset + n > written || (offset + n == written && crc32_finish(crc) != file_crc)) {
+            updater_host_log("updater: the card read back differently for the install, refused\n");
+            io_ok = false; break;
         }
-        u32 written = 0;
+        u32 taken = 0;
         const u64 wt = now_ms();
-        Result wr = FSFILE_Write(installHandle, &written, offset, chunk, (u32)n, 0);
+        Result wr = FSFILE_Write(installHandle, &taken, offset, chunk, (u32)n, 0);
         am_ms += ms_since(wt);
-        if (R_FAILED(wr) || written != n) {
+        if (R_FAILED(wr) || taken != n) {
             char b[128];
             already_installed = (wr == AM_ALREADY_EXISTS);
             if (already_installed) {
@@ -2118,6 +2160,10 @@ void Updater::do_install()
         LightLock_Lock(&lock); progress_done = offset; LightLock_Unlock(&lock);
     }
     free(chunk);
+    if (io_ok && offset != written) {   /* a read error ends the loop like the end of the file does */
+        updater_host_log("updater: the card stopped reading before the end of the file, refused\n");
+        io_ok = false;
+    }
     if (fclose(tmp) != 0) {
         /* read-side close: every byte was already handed to AM, so this must not override the
          * install result — but it is not silent either; the temp is removed by every path below. */
@@ -2126,9 +2172,9 @@ void Updater::do_install()
     const u64 install_ms = ms_since(inst_t0);
     {
         char b[160];
-        snprintf(b, sizeof(b), "updater: install bytes=%llu ms=%llu read_ms=%llu am_ms=%llu checked=%d bad_blocks=%d\n",
+        snprintf(b, sizeof(b), "updater: install bytes=%llu ms=%llu read_ms=%llu am_ms=%llu\n",
                  (unsigned long long)offset, (unsigned long long)install_ms,
-                 (unsigned long long)read_ms, (unsigned long long)am_ms, crc ? 1 : 0, bad_blocks);
+                 (unsigned long long)read_ms, (unsigned long long)am_ms);
         updater_host_log(b);
     }
     /* 11.1 per-run summary: the winning route's download numbers plus the
@@ -2260,7 +2306,7 @@ bool updater_init(const UpdaterHostInfo *host)
 }
 void updater_shutdown(void) { g_updater.shutdown(); }
 void updater_start_check(void) { g_updater.start_check(); }
-UpdaterStatus updater_status(void) { return g_updater.status(); }
+UpdaterStatus updater_status(void) { g_updater.follow_sleep(); return g_updater.status(); }
 void updater_get_result(UpdaterResult *out) { g_updater.get_result(out); }
 void updater_start_install(void) { g_updater.start_install(); }
 void updater_cancel(void) { g_updater.cancel(); }

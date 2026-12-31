@@ -94,14 +94,12 @@ breaks an older build. Checking is **opt-in**: `checked=0` by default.
 
 `connections=1..4` (default **4**) sets how many parallel HTTP range
 connections download the CIA at once, each writing its own byte range into the
-temp file through one SD writer thread. `1` keeps the legacy single-stream
+temp file. `1` keeps the legacy single-stream
 path; unknown sizes and artifacts under 1 MiB always use the single stream.
 A server that ignores `Range` is detected before any body byte lands and the
 download falls back to the single stream on that route. The default is 4 —
 the 3dsDL shape — and the pool budget below is sized so 4 connections fit
-with the whole heap beyond it left for the TLS sessions; the part-shed retry
-(next paragraph) is the safety net if a fourth session cannot be afforded on
-a given heap.
+with the whole heap beyond it left for the TLS sessions.
 
 The writer pool is **one buffer per connection (connections buffers) taken
 from a FIXED budget** (`DL_POOL_BUDGET`, 1536 KiB): the pool AND every
@@ -126,19 +124,20 @@ Allocating the pool is not the same as affording TLS. The Old 3DS appliance
 heap left TLS nothing (`ssl_init failed` rc=35, CA read rc=77, send rc=27 —
 the attempt died after paying connect twice), and at connections=4 even the
 fixed 4 x 16 KiB plan allocated while the fourth TLS sessions OOMed at send
-(rc=27 `Failed sending HTTP request`, zero bytes). So when a multi attempt
-fails with a **resource/TLS-init curl code at zero bytes** (rc 27/35/77/2 on
-a part that never received a byte), the library tears the attempt down
-completely and **retries the same route with one fewer part**, down to the
-2-part floor — each shed connection hands its mbedTLS session's heap back to
-the sessions that remain — and the shed ladder matters more now that the plan
-is 1536 KiB instead of 96: those buffers come out of the same heap the fourth
-TLS session needs. The retry re-downloads from scratch (the temp file is
-removed and rewritten whole) and published progress never moves backwards,
-so the player's percent only climbs. A parts=2 failure, or any failure that
-is not resource-class-at-zero-bytes (a mid-body network error, a server that
-ignores `Range`), falls back exactly as before: same-route single stream,
-then the next route.
+(rc=27 `Failed sending HTTP request`, zero bytes).
+
+A connection that fails never costs the bytes that landed. One that drops asks
+again for what its range still misses; one that gets no byte four times in a
+row, runs out of memory or is refused by the server is closed, and the open
+connections share its range. The others keep receiving meanwhile. Only when no
+connection is left does the download fall back to the single stream on the same
+route, then to the next route.
+
+The finished file is read back before AM sees it: its length, each block's
+CRC-32 as received, and the whole file against the CRC-32 archive.org publishes
+(`updater: verify ok|FAILED bytes=.. crc32=.. published=..`). A mismatch is
+refused. GitHub's API publishes no CRC-32, so a file from there gets the first
+two checks only. The console is kept from sleeping while an install runs.
 
 ## 3DS host requirements (linker and services)
 
